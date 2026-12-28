@@ -1,0 +1,472 @@
+use anyhow::{bail, Result};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default)]
+pub struct SmdMesh {
+    /// flattened triangles (3 model-space positions each, bind pose)
+    pub tris: Vec<[[f32; 3]; 3]>,
+    pub uv: Vec<[[f32; 2]; 3]>,
+    pub weights: Vec<[Vec<(i32, f32)>; 3]>,
+    pub materials: Vec<String>,
+    pub parents: std::collections::HashMap<i32, i32>,
+    pub bind_local: std::collections::HashMap<i32, ([f32; 3], [f32; 3])>,
+    pub bind_world: std::collections::HashMap<i32, (Mat3, [f32; 3])>,
+    pub textures: std::collections::HashMap<String, crate::texture::TextureImage>,
+    pub center: [f32; 3],
+    pub radius: f32,
+}
+
+pub type Mat3 = [[f32; 3]; 3]; // row-major
+
+#[derive(Debug, Clone, Default)]
+pub struct AnimClip {
+    /// per-frame bone local transforms (pos, euler degrees)
+    pub frames: Vec<std::collections::HashMap<i32, ([f32; 3], [f32; 3])>>,
+}
+
+pub fn load_animation_smd(path: &Path) -> Result<AnimClip> {
+    let text = std::fs::read_to_string(path)?;
+    let mut frames: Vec<std::collections::HashMap<i32, ([f32; 3], [f32; 3])>> = Vec::new();
+    let mut section = "";
+    let mut current: Option<std::collections::HashMap<i32, ([f32; 3], [f32; 3])>> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if t == "skeleton" || t == "nodes" || t == "triangles" {
+            section = t;
+            continue;
+        }
+        if t == "end" {
+            if section == "skeleton" {
+                if let Some(f) = current.take() {
+                    frames.push(f);
+                }
+            }
+            section = "";
+            continue;
+        }
+        if section == "skeleton" {
+            if t.starts_with("time") {
+                if let Some(f) = current.take() {
+                    frames.push(f);
+                }
+                current = Some(std::collections::HashMap::new());
+                continue;
+            }
+            if let Some(map) = current.as_mut() {
+                let f: Vec<f32> = t.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                if f.len() >= 7 {
+                    // SMD skeleton rotations are radians; convert to degrees
+                    let d = 180.0 / std::f32::consts::PI;
+                    map.insert(
+                        f[0] as i32,
+                        ([f[1], f[2], f[3]], [f[4] * d, f[5] * d, f[6] * d]),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(f) = current.take() {
+        frames.push(f);
+    }
+    if frames.is_empty() {
+        bail!("no skeleton frames in animation SMD {}", path.display());
+    }
+    Ok(AnimClip { frames })
+}
+
+/// Linear-blend skinning of the bind mesh by one animation frame.
+pub fn skin_frame(mesh: &SmdMesh, clip: &AnimClip, frame_idx: usize) -> Vec<[[f32; 3]; 3]> {
+    let frame = match clip.frames.get(frame_idx) {
+        Some(f) => f,
+        None => return mesh.tris.clone(),
+    };
+    let mut cache: HashMap<i32, (Mat3, [f32; 3])> = HashMap::new();
+    fn frame_world(
+        id: i32,
+        mesh: &SmdMesh,
+        frame: &HashMap<i32, ([f32; 3], [f32; 3])>,
+        cache: &mut HashMap<i32, (Mat3, [f32; 3])>,
+        depth: usize,
+    ) -> (Mat3, [f32; 3]) {
+        if let Some(w) = cache.get(&id) {
+            return *w;
+        }
+        let (pos, eul) = frame
+            .get(&id)
+            .copied()
+            .or_else(|| mesh.bind_local.get(&id).copied())
+            .unwrap_or(([0.0; 3], [0.0; 3]));
+        let rot = euler_to_matrix_deg(eul);
+        let parent = mesh.parents.get(&id).copied().unwrap_or(-1);
+        let world = if parent >= 0 && depth < 512 {
+            let (pm, pt) = frame_world(parent, mesh, frame, cache, depth + 1);
+            let m = mat_mul(&pm, &rot);
+            let tp = mat_vec(&pm, pos);
+            (m, [tp[0] + pt[0], tp[1] + pt[1], tp[2] + pt[2]])
+        } else {
+            (rot, pos)
+        };
+        cache.insert(id, world);
+        world
+    }
+    let mut skin_cache: HashMap<i32, (Mat3, [f32; 3])> = HashMap::new();
+    let mut out: Vec<[[f32; 3]; 3]> = Vec::with_capacity(mesh.tris.len());
+    for (ti, tri) in mesh.tris.iter().enumerate() {
+        let mut wt = [[0.0f32; 3]; 3];
+        for ci in 0..3 {
+            let p = tri[ci];
+            let ws = &mesh.weights[ti][ci];
+            let total: f32 = ws.iter().map(|w| w.1).sum();
+            if ws.is_empty() || total <= 0.0 {
+                wt[ci] = p;
+                continue;
+            }
+            let mut acc = [0.0f32; 3];
+            for (bone, w) in ws {
+                let (sm, st) = *skin_cache.entry(*bone).or_insert_with(|| {
+                    let (fm, ft) = frame_world(*bone, mesh, frame, &mut cache, 0);
+                    let (bm, bt) = mesh
+                        .bind_world
+                        .get(bone)
+                        .copied()
+                        .unwrap_or(([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]));
+                    // S = Wframe * inv(Wbind); inv rot = transpose.
+                    // S_trans = tf - Rf * Rb^T * tb
+                    let mut rt = [[0.0f32; 3]; 3];
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            rt[r][c] = bm[c][r];
+                        }
+                    }
+                    let sm = mat_mul(&fm, &rt);
+                    let corr = mat_vec(&fm, mat_vec(&rt, bt));
+                    (sm, [ft[0] - corr[0], ft[1] - corr[1], ft[2] - corr[2]])
+                });
+                let rp = mat_vec(&sm, p);
+                let f = w / total;
+                acc[0] += (rp[0] + st[0]) * f;
+                acc[1] += (rp[1] + st[1]) * f;
+                acc[2] += (rp[2] + st[2]) * f;
+            }
+            wt[ci] = acc;
+        }
+        out.push(wt);
+    }
+    out
+}
+
+fn euler_to_matrix_deg(e: [f32; 3]) -> Mat3 {
+    // SMD/MDL bone rotations use the ZYX convention: R = Rz * Ry * Rx
+    // (verified against MDL bone quaternions and poseToBone matrices).
+    let (sx, cx) = e[0].to_radians().sin_cos();
+    let (sy, cy) = e[1].to_radians().sin_cos();
+    let (sz, cz) = e[2].to_radians().sin_cos();
+    let rx = [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]];
+    let ry = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
+    let rz = [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]];
+    mat_mul(&mat_mul(&rz, &ry), &rx)
+}
+
+fn mat_vec(m: &Mat3, v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn mat_mul(a: &Mat3, b: &Mat3) -> Mat3 {
+    let mut m = [[0.0f32; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            m[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+        }
+    }
+    m
+}
+
+fn world_of(
+    id: i32,
+    parents: &HashMap<i32, i32>,
+    local: &HashMap<i32, ([f32; 3], [f32; 3])>,
+    cache: &mut HashMap<i32, (Mat3, [f32; 3])>,
+    depth: usize,
+) -> (Mat3, [f32; 3]) {
+    if let Some(w) = cache.get(&id) {
+        return *w;
+    }
+    let (pos, eul) = local.get(&id).copied().unwrap_or(([0.0; 3], [0.0; 3]));
+    let rot = euler_to_matrix_deg(eul);
+    let parent = parents.get(&id).copied().unwrap_or(-1);
+    let world = if parent >= 0 && depth < 512 {
+        let (pm, pt) = world_of(parent, parents, local, cache, depth + 1);
+        let m = mat_mul(&pm, &rot);
+        let tp = mat_vec(&pm, pos);
+        (m, [tp[0] + pt[0], tp[1] + pt[1], tp[2] + pt[2]])
+    } else {
+        (rot, pos)
+    };
+    cache.insert(id, world);
+    world
+}
+
+/// Load a reference-mesh SMD (nodes + skeleton time 0 + triangles)
+/// into world-space triangles for the 3D preview.
+pub fn load_reference_smd(path: &Path) -> Result<SmdMesh> {
+    let text = std::fs::read_to_string(path)?;
+    let mut parents: HashMap<i32, i32> = HashMap::new();
+    let mut local: HashMap<i32, ([f32; 3], [f32; 3])> = HashMap::new();
+    let mut raw_tris: Vec<[(i32, [f32; 3], [f32; 2], Vec<(i32, f32)>); 3]> = Vec::new();
+    let mut tri_uv: Vec<[[f32; 2]; 3]> = Vec::new();
+    let mut tri_weights: Vec<[Vec<(i32, f32)>; 3]> = Vec::new();
+    let mut tri_materials: Vec<String> = Vec::new();
+    let mut current_material = String::from("default");
+    let mut section = "";
+    let mut in_first_frame = false;
+    let mut pending: Vec<(i32, [f32; 3], [f32; 2], Vec<(i32, f32)>)> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t == "nodes" || t == "skeleton" || t == "triangles" {
+            section = t;
+            in_first_frame = false;
+            continue;
+        }
+        if t == "end" {
+            section = "";
+            continue;
+        }
+        match section {
+            "nodes" => {
+                let parts: Vec<&str> = t.split_whitespace().collect();
+                if parts.len() >= 3 {
+                    if let (Ok(id), Ok(parent)) =
+                        (parts[0].parse::<i32>(), parts[2].parse::<i32>())
+                    {
+                        parents.insert(id, parent);
+                    }
+                }
+            }
+            "skeleton" => {
+                if t.starts_with("time") {
+                    in_first_frame = local.is_empty();
+                    continue;
+                }
+                if !in_first_frame {
+                    continue;
+                }
+                let f: Vec<f32> = t
+                    .split_whitespace()
+                    .filter_map(|x| x.parse().ok())
+                    .collect();
+                if f.len() >= 7 {
+                    let d = 180.0 / std::f32::consts::PI;
+                    local.insert(
+                        f[0] as i32,
+                        (
+                            [f[1], f[2], f[3]],
+                            [f[4] * d, f[5] * d, f[6] * d],
+                        ),
+                    );
+                }
+            }
+            "triangles" => {
+                let parts: Vec<&str> = t.split_whitespace().collect();
+                if parts.len() >= 4 && parts[0].parse::<i32>().is_ok() {
+                    let bone: i32 = parts[0].parse().unwrap();
+                    let p = [
+                        parts[1].parse::<f32>().unwrap_or(0.0),
+                        parts[2].parse::<f32>().unwrap_or(0.0),
+                        parts[3].parse::<f32>().unwrap_or(0.0),
+                    ];
+                    let uv = [
+                        parts.get(7).and_then(|s| s.parse().ok()).unwrap_or(0.0),
+                        parts.get(8).and_then(|s| s.parse().ok()).unwrap_or(0.0),
+                    ];
+                    let mut ws = Vec::new();
+                    if let Some(cnt) = parts.get(9).and_then(|s| s.parse::<usize>().ok()) {
+                        for k in 0..cnt {
+                            if let (Some(b), Some(w)) = (
+                                parts.get(10 + k * 2).and_then(|s| s.parse::<i32>().ok()),
+                                parts.get(11 + k * 2).and_then(|s| s.parse::<f32>().ok()),
+                            ) {
+                                ws.push((b, w));
+                            }
+                        }
+                    }
+                    if ws.is_empty() {
+                        ws.push((bone, 1.0));
+                    }
+                    pending.push((bone, p, uv, ws));
+                    if pending.len() == 3 {
+                        raw_tris.push([pending[0].clone(), pending[1].clone(), pending[2].clone()]);
+                        tri_uv.push([pending[0].2, pending[1].2, pending[2].2]);
+                        tri_weights
+                            .push([pending[0].3.clone(), pending[1].3.clone(), pending[2].3.clone()]);
+                        tri_materials.push(current_material.clone());
+                        pending.clear();
+                    }
+                } else if !t.is_empty() && !t.starts_with("//") {
+                    current_material = t.trim_matches('"').to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    if raw_tris.is_empty() {
+        bail!("no triangles found in SMD {}", path.display());
+    }
+    // SMD triangle positions are already in model space (the bone
+    // index on each vertex only carries skinning weights), so they
+    // are used as-is for the preview.
+    let tris: Vec<[[f32; 3]; 3]> = raw_tris.iter().map(|t| [t[0].1, t[1].1, t[2].1]).collect();
+    let mut bw_cache: HashMap<i32, (Mat3, [f32; 3])> = HashMap::new();
+    let all_ids: Vec<i32> = parents
+        .keys()
+        .chain(local.keys())
+        .copied()
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    for id in &all_ids {
+        world_of(*id, &parents, &local, &mut bw_cache, 0);
+    }
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for tri in &tris {
+        for p in tri {
+            for c in 0..3 {
+                min[c] = min[c].min(p[c]);
+                max[c] = max[c].max(p[c]);
+            }
+        }
+    }
+    let mut mesh = SmdMesh {
+        uv: tri_uv,
+        weights: tri_weights,
+        materials: tri_materials,
+        parents: parents.clone(),
+        bind_local: local.clone(),
+        bind_world: bw_cache,
+        textures: std::collections::HashMap::new(),
+        center: [
+            (min[0] + max[0]) / 2.0,
+            (min[1] + max[1]) / 2.0,
+            (min[2] + max[2]) / 2.0,
+        ],
+        radius: [
+            (max[0] - min[0]) / 2.0,
+            (max[1] - min[1]) / 2.0,
+            (max[2] - min[2]) / 2.0,
+        ]
+        .into_iter()
+        .fold(0.0f32, f32::max)
+        .max(0.001),
+        tris,
+    };
+    attach_textures(&mut mesh, path);
+    Ok(mesh)
+}
+
+/// Find and load VTF textures for the mesh materials by searching
+/// `materials/` trees above the SMD (and $CROWBARRS_TEXTURES).
+pub fn attach_textures(mesh: &mut SmdMesh, smd_path: &Path) {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("CROWBARRS_TEXTURES") {
+        if !p.is_empty() {
+            roots.push(PathBuf::from(p));
+        }
+    }
+    let mut dir = smd_path.parent().map(|p| p.to_path_buf());
+    for _ in 0..8 {
+        match dir {
+            Some(d) => {
+                roots.push(d.clone());
+                dir = d.parent().map(|p| p.to_path_buf());
+            }
+            None => break,
+        }
+    }
+    let wanted: Vec<String> = mesh
+        .materials
+        .iter()
+        .filter(|m| !m.is_empty())
+        .cloned()
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    for mat in wanted {
+        let stem = mat
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&mat)
+            .rsplit_once('.')
+            .map(|(a, _)| a)
+            .unwrap_or(&mat)
+            .to_lowercase();
+        let mut found: Option<std::path::PathBuf> = None;
+        let mut vmt_found: Option<std::path::PathBuf> = None;
+        'outer: for root in &roots {
+            let mat_root = root.join("materials");
+            if !mat_root.is_dir() {
+                continue;
+            }
+            let mut stack = vec![mat_root];
+            let mut visited = 0usize;
+            while let Some(d) = stack.pop() {
+                if let Ok(entries) = std::fs::read_dir(&d) {
+                    for e in entries.flatten() {
+                        visited += 1;
+                        if visited > 20000 {
+                            break;
+                        }
+                        let p = e.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if let Some(ext) = p.extension() {
+                            let fstem = p
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().to_lowercase())
+                                .unwrap_or_default();
+                            if fstem == stem && ext.eq_ignore_ascii_case("vtf") {
+                                found = Some(p);
+                                break 'outer;
+                            }
+                            if fstem == stem && ext.eq_ignore_ascii_case("vmt") && vmt_found.is_none() {
+                                vmt_found = Some(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if found.is_none() {
+            if let Some(vmt) = &vmt_found {
+                if let Ok(text) = std::fs::read_to_string(vmt) {
+                    if let Some(pos) = text.to_lowercase().find("$basetexture") {
+                        let rest = &text[pos..];
+                        if let Some(q1) = rest.find('"') {
+                            if let Some(q2) = rest[q1 + 1..].find('"') {
+                                let base = &rest[q1 + 1..q1 + 1 + q2];
+                                for root in &roots {
+                                    let cand = root
+                                        .join("materials")
+                                        .join(format!("{}.vtf", base.replace('\\', "/")));
+                                    if cand.exists() {
+                                        found = Some(cand);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(p) = found {
+            if let Ok(tex) = crate::texture::load_vtf(&p) {
+                mesh.textures.insert(mat, tex);
+            }
+        }
+    }
+}
