@@ -1,22 +1,60 @@
 use crate::{decompile, packages, patch::PatchOptions, settings::Settings, tools};
 use eframe::egui;
-use std::path::PathBuf;
+#[allow(unused_imports)]
+use egui_phosphor::regular as ph;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
+
+const BG_APP: egui::Color32 = egui::Color32::from_rgb(21, 24, 30);
+const BG_PANEL: egui::Color32 = egui::Color32::from_rgb(25, 29, 37);
+const BG_CARD: egui::Color32 = egui::Color32::from_rgb(32, 37, 47);
+const BG_FIELD: egui::Color32 = egui::Color32::from_rgb(20, 23, 29);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(55, 63, 78);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(76, 141, 255);
+const ACCENT_DARK: egui::Color32 = egui::Color32::from_rgb(43, 88, 168);
+const TEXT_MAIN: egui::Color32 = egui::Color32::from_rgb(232, 238, 247);
+const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(148, 160, 180);
+const TEXT_OK: egui::Color32 = egui::Color32::from_rgb(112, 207, 151);
+const TEXT_ERR: egui::Color32 = egui::Color32::from_rgb(238, 120, 120);
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Decompile,
     Compile,
-    Pack,
-    Unpack,
-    View,
-    Workshop,
-    SetupGames,
     Edit,
     Patch,
+    View,
+    Pack,
+    Unpack,
+    Download,
+    Publish,
+    SetupGames,
     Options,
     Update,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PathTarget {
+    Input,
+    InputFolder,
+    Output,
+    PackOutput,
+    UnpackPackage,
+    CompileQc,
+    CompileGame,
+    CompileOut,
+    WsFolder,
+    WsPreview,
+    WsOutdir,
+    EditQc,
+    PatchMdl,
+    ViewSmd,
+    ViewAnim,
+    SetupGame,
+    UpdateDownload,
+    UpdateNew,
+    Executable,
 }
 
 struct App {
@@ -90,6 +128,8 @@ struct App {
     settings: Settings,
     status: String,
     pending: Option<Receiver<String>>,
+    info_text: String,
+    edit_preview: String,
     // View tab 3D preview
     view_smd: String,
     view_mesh: Option<crate::viewer::SmdMesh>,
@@ -185,6 +225,8 @@ impl Default for App {
             settings,
             status: String::new(),
             pending: None,
+            info_text: String::new(),
+            edit_preview: String::new(),
             view_smd: String::new(),
             view_mesh: None,
             view_yaw: 0.6,
@@ -367,8 +409,14 @@ impl App {
         let over: i32 = self.view_override_version.trim().parse().unwrap_or(0);
         let over = if over > 0 { Some(over) } else { None };
         match decompile::model_info_with_override(&PathBuf::from(&self.input), over) {
-            Ok(info) => self.status = info,
-            Err(e) => self.status = format!("Error: {:#}", e),
+            Ok(info) => {
+                self.info_text = info.clone();
+                self.status = info;
+            }
+            Err(e) => {
+                self.info_text = format!("Error: {:#}", e);
+                self.status = format!("Error: {:#}", e);
+            }
         }
     }
     fn run_unpack(&mut self) {
@@ -969,18 +1017,16 @@ fn draw_mesh_view(
     let _ = resp;
 }
 
-fn labeled(ui: &mut egui::Ui, label: &str, value: &mut String) {
-    ui.horizontal(|ui| {
-        ui.add_sized([170.0, 0.0], egui::Label::new(egui::RichText::new(label).color(egui::Color32::from_rgb(180, 188, 200))));
-        ui.add(
-            egui::TextEdit::singleline(value)
-                .desired_width(f32::INFINITY)
-                .margin(egui::vec2(6.0, 3.0)),
-        );
-    });
-}
-
 impl App {
+    fn set_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        if tab == Tab::Publish {
+            self.ws_publish = true;
+        } else if tab == Tab::Download {
+            self.ws_publish = false;
+        }
+    }
+
     fn tab_name_str(&self) -> Option<&'static str> {
         match self.tab {
             Tab::Decompile => Some("decompile"),
@@ -988,11 +1034,13 @@ impl App {
             Tab::Pack => Some("pack"),
             Tab::Unpack => Some("unpack"),
             Tab::View => Some("view"),
-            Tab::Workshop => Some("publish"),
+            Tab::Publish => Some("publish"),
+            Tab::Download => Some("download"),
             Tab::Edit => Some("edit"),
             _ => None,
         }
     }
+
     fn apply_drop_path(&mut self, path: &PathBuf, set_via_auto_open: bool) {
         let r = crate::options::resolve_drop_path(
             path,
@@ -1029,7 +1077,8 @@ impl App {
         }
         let tab = match r.tab.as_str() {
             "unpack" => Some(Tab::Unpack),
-            "publish" | "download" => Some(Tab::Workshop),
+            "publish" => Some(Tab::Publish),
+            "download" => Some(Tab::Download),
             "preview" | "view" => Some(Tab::View),
             "decompile" => Some(Tab::Decompile),
             "compile" => Some(Tab::Compile),
@@ -1037,959 +1086,84 @@ impl App {
             _ => None,
         };
         if let Some(t) = tab {
-            self.tab = t;
+            self.set_tab(t);
         }
         self.status = format!("Opened {} -> {} ({})", path.display(), r.action, r.tab);
     }
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_pending(ctx);
-        // MainForm_DragDrop: dropped files use the DragAndDrop options.
-        let dropped: Option<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .find_map(|f| f.path.clone())
-        });
-        if let Some(p) = dropped {
-            self.apply_drop_path(&p, false);
-        }
-        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                for (tab, label) in [
-                    (Tab::Decompile, "Decompile"),
-                    (Tab::Compile, "Compile"),
-                    (Tab::Pack, "Pack"),
-                    (Tab::Unpack, "Unpack"),
-                    (Tab::View, "View"),
-                    (Tab::Workshop, "Workshop"),
-                    (Tab::SetupGames, "Setup Games"),
-                    (Tab::Edit, "Edit"),
-                    (Tab::Patch, "Patch"),
-                    (Tab::Options, "Options"),
-                    (Tab::Update, "Update"),
-                ] {
-                    ui.selectable_value(&mut self.tab, tab, label);
-                }
-            });
-        });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.label(
-                egui::RichText::new("CrowbarRS")
-                    .size(20.0)
-                    .strong()
-                    .color(egui::Color32::from_rgb(225, 232, 242)),
-            );
-            match self.tab {
-                Tab::Compile => {
-                    ui.label("Compile a QC via studiomdl (Crowbar++ Compile mode)");
-                    labeled(ui, "QC file", &mut self.compile_qc);
-                    labeled(ui, "Game dir (-game)", &mut self.compile_game);
-                    labeled(ui, "Output dir (-outdir)", &mut self.compile_out);
-                    labeled(ui, "studiomdl path", &mut self.compile_studiomdl);
-                    labeled(ui, "Options text", &mut self.settings.compile_options_text);
-                    ui.checkbox(&mut self.settings.compile_nop4, "-nop4");
-                    ui.checkbox(&mut self.settings.compile_verbose, "-verbose");
-                    ui.checkbox(&mut self.settings.compile_log, "Write compile-log.txt");
-                    ui.checkbox(&mut self.settings.compile_define_bones, "DefineBones QCI from compiler output");
-                    ui.checkbox(&mut self.settings.compile_define_bones_create_file, "DefineBones: CreateFile");
-                    ui.checkbox(&mut self.settings.compile_define_bones_overwrite_qci, "DefineBones: OverwriteQciFile");
-                    ui.checkbox(&mut self.settings.compile_define_bones_modify_qc, "DefineBones: ModifyQcFile ($include)");
-                    labeled(ui, "DefineBones QCI file", &mut self.settings.compile_qci_file_name);
-                    ui.checkbox(
-                        &mut self.settings.compile_recursive,
-                        "Folder and subfolders (when QC is a folder)",
-                    );
-                    labeled(
-                        ui,
-                        "Output option (game_models_folder|work_folder|subfolder)",
-                        &mut self.settings.compile_output_option,
-                    );
-                    labeled(ui, "Output subfolder name", &mut self.settings.compile_output_subfolder_name);
-                    labeled(ui, "Compile work path", &mut self.settings.compile_output_work_path);
-                    if ui.button("Use output option for Output dir").clicked() {
-                        let qc = PathBuf::from(&self.compile_qc);
-                        let game = opt_path(&self.compile_game);
-                        self.compile_out = crate::settings::resolve_compile_output(
-                            &qc,
-                            None,
-                            game.as_deref(),
-                            &self.settings,
-                        )
-                        .to_string_lossy()
-                        .into_owned();
-                    }
-                }
-                Tab::Workshop => {
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.ws_publish, false, "Download");
-                        ui.selectable_value(&mut self.ws_publish, true, "Publish");
-                    });
-                    if self.ws_publish {
-                        labeled(ui, "Addon folder", &mut self.ws_folder);
-                        labeled(ui, "App ID (4000=GMod gmpublish, else SteamCMD VDF)", &mut self.ws_pub_app);
-                        labeled(ui, "Workshop item ID (0 = new)", &mut self.ws_pub_id);
-                        labeled(ui, "Title", &mut self.ws_title);
-                        labeled(ui, "Tags (comma separated)", &mut self.ws_tags);
-                        labeled(ui, "Description", &mut self.ws_desc);
-                        labeled(ui, "Change note", &mut self.ws_changenote);
-                        labeled(ui, "Preview file", &mut self.ws_preview);
-                        labeled(ui, "Visibility (0 public,1 friends,2 private)", &mut self.ws_visibility);
-                        labeled(ui, "SteamCMD path", &mut self.ws_steamcmd);
-                        labeled(ui, "Steam user", &mut self.ws_user);
-                        ui.horizontal(|ui| {
-                            if ui.button("List published items (gmpublish list)").clicked() {
-                                let tool = opt_path(&self.ws_gmpublish);
-                                match tools::list_workshop_gmpublish(tool.as_deref()) {
-                                    Ok(out) => self.status = out.trim().to_string(),
-                                    Err(e) => self.status = format!("Error: {:#}", e),
-                                }
-                            }
-                            ui.checkbox(
-                                &mut self.ws_confirm_delete,
-                                "Confirm delete (DeleteItemForm)",
-                            );
-                            if ui.button("Delete item...").clicked() {
-                                let id: u64 = self.ws_pub_id.trim().parse().unwrap_or(0);
-                                match tools::delete_workshop_item(id, self.ws_confirm_delete) {
-                                    Ok(m) => self.status = m,
-                                    Err(e) => self.status = format!("Error: {:#}", e),
-                                }
-                            }
-                        });
-                        if ui.button("Read addon.json from folder").clicked() {
-                            let p = PathBuf::from(&self.ws_folder).join("addon.json");
-                            match tools::read_addon_json(&p) {
-                                Ok(info) => {
-                                    self.ws_title = info.title;
-                                    let mut all = Vec::new();
-                                    if !info.type_name.is_empty() {
-                                        all.push(info.type_name);
-                                    }
-                                    all.extend(info.tags);
-                                    self.ws_tags = all.join(", ");
-                                    self.status =
-                                        format!("Loaded {}", p.display());
-                                }
-                                Err(e) => {
-                                    self.status = format!("Error: {:#}", e)
-                                }
-                            }
-                        }
-                        labeled(ui, "gmpublish path", &mut self.ws_gmpublish);
-                        labeled(ui, "Extra args", &mut self.ws_extra);
-                    } else {
-                        // Crowbar++ SteamAppInfo list: pick a known game
-                        // profile (fills App ID and shows content types).
-                        let current = self
-                            .ws_app
-                            .trim()
-                            .parse::<u32>()
-                            .ok()
-                            .and_then(crate::games::info_for_app);
-                        let selected_text = current
-                            .map(|g| format!("{} ({})", g.name, g.app_id))
-                            .unwrap_or_else(|| "Custom / unknown app".to_string());
-                        egui::ComboBox::from_label("Game profile")
-                            .selected_text(selected_text)
-                            .show_ui(ui, |ui| {
-                                for g in crate::games::STEAM_APP_INFOS {
-                                    let selected =
-                                        self.ws_app.trim() == g.app_id.to_string();
-                                    if ui
-                                        .selectable_label(
-                                            selected,
-                                            format!("{} ({})", g.name, g.app_id),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.ws_app = g.app_id.to_string();
-                                    }
-                                }
-                            });
-                        if let Some(g) = current {
-                            let exts = if g.content_extensions.is_empty() {
-                                "any".to_string()
-                            } else {
-                                g.content_extensions
-                                    .iter()
-                                    .map(|(e, d)| format!(".{} ({})", e, d))
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            };
-                            ui.label(format!("Content: {}", exts));
-                            if !g.tags.is_empty() {
-                                ui.label(format!("Upload tags: {}", g.tags.join(", ")));
-                            }
-                        }
-                        labeled(ui, "App ID", &mut self.ws_app);
-                        labeled(ui, "Workshop item ID", &mut self.ws_item);
-                        labeled(ui, "Steam user (blank=anonymous)", &mut self.ws_user);
-                        labeled(ui, "SteamCMD path", &mut self.ws_steamcmd);
-                        labeled(ui, "Copy .gma to (output dir)", &mut self.ws_outdir);
-                        ui.checkbox(&mut self.ws_unpack, "Unpack .gma after download");
-                        ui.label("Download output file name options");
-                        ui.checkbox(
-                            &mut self.settings.download_use_item_id,
-                            "Use item ID as file name",
-                        );
-                        ui.checkbox(
-                            &mut self.settings.download_prepend_title,
-                            "Prepend item title",
-                        );
-                        ui.checkbox(
-                            &mut self.settings.download_append_datetime,
-                            "Append update date/time",
-                        );
-                        ui.checkbox(
-                            &mut self.settings.download_replace_spaces,
-                            "Replace spaces with underscores",
-                        );
-                        ui.checkbox(
-                            &mut self.settings.download_convert_expected,
-                            "Convert to expected file or folder (GMod .lzma -> .gma)",
-                        );
-                        labeled(
-                            ui,
-                            "Download output option (documents_folder|work_folder)",
-                            &mut self.settings.download_output_option,
-                        );
-                        labeled(ui, "Download work path", &mut self.settings.download_work_path);
-                        if ui.button("Use output option for output dir").clicked() {
-                            self.ws_outdir = crate::settings::resolve_download_output(&self.settings)
-                                .to_string_lossy()
-                                .into_owned();
-                        }
-                    }
-                }
-                Tab::SetupGames => {
-                    ui.label("Game setups (feeds Compile/Workshop defaults)");
-                    let names: Vec<String> = self
-                        .settings
-                        .setups
-                        .iter()
-                        .map(|s| s.name.clone())
-                        .collect();
-                    let mut changed = false;
-                    for (i, n) in names.into_iter().enumerate() {
-                        if ui
-                            .radio_value(&mut self.settings.selected_setup, i, n)
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        self.load_setup_fields();
-                    }
-                    labeled(ui, "Name", &mut self.su_name);
-                    labeled(ui, "Game dir (gameinfo.txt)", &mut self.su_game);
-                    labeled(ui, "studiomdl path", &mut self.su_studiomdl);
-                    labeled(ui, "Steam App ID", &mut self.su_appid);
-                    labeled(ui, "Viewer path", &mut self.su_viewer);
-                    labeled(ui, "Unpacker path", &mut self.su_unpacker);
-                    labeled(ui, "Engine", &mut self.su_engine);
-                    labeled(ui, "GameApp path", &mut self.su_gameapp);
-                    labeled(ui, "GameApp options", &mut self.su_gameopts);
-                    labeled(ui, "Mapping tool path", &mut self.su_mapping);
-                    labeled(ui, "Packer path", &mut self.su_packer);
-                    ui.label("Steam library paths (one per line)");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.su_libraries)
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.label("Macros ($NAME$=value, one per line)");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.su_macros)
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.button("Add").clicked() {
-                            self.sync_setup_fields();
-                            let mut s = self.settings.selected().clone();
-                            if s.name.trim().is_empty() {
-                                s.name = "<New Game>".to_string();
-                            }
-                            self.settings.setups.push(s);
-                            self.settings.selected_setup =
-                                self.settings.setups.len() - 1;
-                            self.load_setup_fields();
-                            self.save_settings();
-                        }
-                        if ui.button("Clone").clicked() {
-                            self.sync_setup_fields();
-                            let mut s = self.settings.selected().clone();
-                            s.name = format!("Clone of {}", s.name);
-                            self.settings.setups.push(s);
-                            self.settings.selected_setup =
-                                self.settings.setups.len() - 1;
-                            self.load_setup_fields();
-                            self.save_settings();
-                        }
-                        if ui.button("Run game").clicked() {
-                            self.sync_setup_fields();
-                            let sel = self.settings.selected().clone();
-                            let game = PathBuf::from(&sel.game_dir);
-                            let exe = PathBuf::from(&sel.game_app_path);
-                            let opts = sel.game_app_options.clone();
-                            let app = sel.app_id.clone();
-                            self.run_async(ctx, "Run game", move || {
-                                crate::gameapp::run_game_app(
-                                    &game, &exe, &opts, &app, &[],
-                                )
-                                .map_err(|e| format!("{:#}", e))?;
-                                Ok(format!(
-                                    "Game app {} finished for {}",
-                                    exe.display(),
-                                    game.display()
-                                ))
-                            });
-                        }
-                        if ui.button("Run mapping tool").clicked() {
-                            self.sync_setup_fields();
-                            let sel = self.settings.selected().clone();
-                            let game = PathBuf::from(&sel.game_dir);
-                            let tool = PathBuf::from(&sel.mapping_tool);
-                            self.run_async(ctx, "Mapping tool", move || {
-                                tools::run_mapping_tool(&game, &tool, &[])
-                                    .map_err(|e| format!("{:#}", e))?;
-                                Ok(format!(
-                                    "Mapping tool {} finished for {}",
-                                    tool.display(),
-                                    game.display()
-                                ))
-                            });
-                        }
-                        if ui.button("Delete").clicked()
-                            && self.settings.setups.len() > 1
-                        {
-                            let idx = self.settings.selected_setup;
-                            self.settings.setups.remove(idx);
-                            self.settings.selected_setup =
-                                idx.min(self.settings.setups.len() - 1);
-                            self.load_setup_fields();
-                            self.save_settings();
-                        }
-                        if ui.button("Save").clicked() {
-                            self.save_settings();
-                        }
-                        if ui.button("Auto-detect from libraries").clicked() {
-                            self.sync_setup_fields();
-                            let detected =
-                                crate::settings::autodetect_from_libraries(
-                                    &self.settings.steam_libraries.clone(),
-                                );
-                            let mut names: Vec<String> = Vec::new();
-                            for g in &detected {
-                                names.push(format!("{} ({})", g.name, g.app_id));
-                                if let Some(existing) = self
-                                    .settings
-                                    .setups
-                                    .iter_mut()
-                                    .find(|s| s.app_id == g.app_id)
-                                {
-                                    existing.game_dir =
-                                        g.game_dir.to_string_lossy().into_owned();
-                                    if !g.studiomdl.as_os_str().is_empty() {
-                                        existing.studiomdl =
-                                            g.studiomdl.to_string_lossy().into_owned();
-                                    }
-                                    existing.name = g.name.clone();
-                                } else {
-                                    self.settings.setups.push(
-                                        crate::settings::GameSetup {
-                                            name: g.name.clone(),
-                                            game_dir: g
-                                                .game_dir
-                                                .to_string_lossy()
-                                                .into_owned(),
-                                            studiomdl: g
-                                                .studiomdl
-                                                .to_string_lossy()
-                                                .into_owned(),
-                                            app_id: g.app_id.clone(),
-                                            viewer: String::new(),
-                                            unpacker: String::new(),
-                                            engine: String::new(),
-                                            game_app_path: g
-                                                .install_dir
-                                                .to_string_lossy()
-                                                .into_owned(),
-                                            game_app_options: String::new(),
-                                            mapping_tool: String::new(),
-                                            packer: String::new(),
-                                        },
-                                    );
-                                }
-                            }
-                            self.load_setup_fields();
-                            self.save_settings();
-                            self.status = if detected.is_empty() {
-                                "Auto-detect: no games found in the configured libraries"
-                                    .to_string()
-                            } else {
-                                format!(
-                                    "Auto-detected {} game(s): {}",
-                                    detected.len(),
-                                    names.join(", ")
-                                )
-                            };
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("Create models folder tree (game VPKs)").clicked() {
-                            let path = self.su_game.trim();
-                            if path.is_empty() {
-                                self.status =
-                                    "Create models folder tree: Game dir is empty".to_string();
-                            } else {
-                                match packages::create_models_folder_tree(std::path::Path::new(path))
-                                {
-                                    Ok(t) => {
-                                        self.status = format!(
-                                            "Models folder tree: {} package(s), {} models/ entries, {} folder(s) created",
-                                            t.packages_scanned, t.model_entries, t.dirs_created
-                                        )
-                                    }
-                                    Err(e) => self.status = format!("Error: {:#}", e),
-                                }
-                            }
-                        }
-                    });
-                }
-                Tab::Edit => {
-                    ui.label("QC file or folder:");
-                    labeled(ui, "QC path", &mut self.edit_qc);
-                    ui.horizontal(|ui| {
-                        if ui.button("Use in Compile").clicked() {
-                            self.compile_qc = self.edit_qc.clone();
-                            self.settings.last_qc = self.edit_qc.clone();
-                            let _ = crate::settings::save_settings(&self.settings);
-                            self.tab = Tab::Compile;
-                            self.status = "QC set in Compile tab".to_string();
-                        }
-                        if ui.button("Open in editor").clicked() {
-                            let path = self.edit_qc.clone();
-                            match std::process::Command::new("xdg-open")
-                                .arg(&path)
-                                .spawn()
-                            {
-                                Ok(_) => self.status = format!("Opening {}", path),
-                                Err(e) => {
-                                    self.status = format!("Error opening editor: {}", e)
-                                }
-                            }
-                        }
-                        if ui.button("Decompile").clicked() {
-                            self.run_edit_decompile();
-                        }
-                    });
-                }
-                Tab::Patch => {
-                    ui.label("Patch an MDL binary (writes a *_patched.mdl copy)");
-                    labeled(ui, "MDL input (file or folder)", &mut self.patch_mdl);
-                    ui.checkbox(
-                        &mut self.patch_recursive,
-                        "Folder and subfolders (when input is a folder)",
-                    );
-                    labeled(ui, "Internal MDL name", &mut self.patch_internal);
-                    ui.horizontal(|ui| {
-                        ui.label("Illum position (X Y Z)");
-                        ui.text_edit_singleline(&mut self.patch_illum_x);
-                        ui.text_edit_singleline(&mut self.patch_illum_y);
-                        ui.text_edit_singleline(&mut self.patch_illum_z);
-                    });
-                    labeled(ui, "ANI file name", &mut self.patch_ani);
-                    labeled(ui, "CD material (first path)", &mut self.patch_cd);
-                    labeled(ui, "Bodygroup name (first)", &mut self.patch_bodygroup);
-                    ui.checkbox(&mut self.patch_ambient, "Ambient Boost");
-                    ui.checkbox(&mut self.patch_opaque, "Opaque");
-                    ui.checkbox(&mut self.patch_mostly, "Mostly Opaque");
-                    ui.checkbox(&mut self.patch_hb_enabled, "Edit hitbox (first set)");
-                    labeled(ui, "Hitbox index", &mut self.patch_hb_index);
-                    labeled(ui, "Hitbox group", &mut self.patch_hb_group);
-                    labeled(ui, "Hitbox min (X Y Z)", &mut self.patch_hb_min);
-                    labeled(ui, "Hitbox max (X Y Z)", &mut self.patch_hb_max);
-                }
-                Tab::Update => {
-                    ui.label(format!(
-                        "Current version: {}",
-                        env!("CARGO_PKG_VERSION")
-                    ));
-                    ui.label("Check the latest Crowbar++ GitHub release, download and extract it (UpdateUserControl).");
-                    labeled(ui, "Download folder", &mut self.settings.update_download_path);
-                    ui.checkbox(
-                        &mut self.settings.update_to_new_path,
-                        "Update to new folder (keep current version)",
-                    );
-                    labeled(
-                        ui,
-                        "Update folder",
-                        &mut self.settings.update_download_path_new,
-                    );
-                    ui.checkbox(
-                        &mut self.settings.update_copy_settings,
-                        "Copy settings from current version to new version",
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.button("Check for update").clicked() {
-                            self.run_update(ctx, "check");
-                        }
-                        if ui.button("Download update").clicked() {
-                            self.run_update(ctx, "download");
-                        }
-                        if ui.button("Update").clicked() {
-                            self.run_update(ctx, "update");
-                        }
-                        if ui.button("Save settings").clicked() {
-                            self.save_settings();
-                            self.status = "Settings saved".to_string();
-                        }
-                    });
-                }
-                Tab::Options => {
-                    ui.label("Options (persisted alongside game setups)");
-                    ui.checkbox(
-                        &mut self.settings.stricter_format,
-                        "Stricter SMD format (no indent on time lines)",
-                    );
-                    ui.checkbox(
-                        &mut self.settings.debug_info,
-                        "Write decompile debug log files",
-                    );
-                    ui.checkbox(
-                        &mut self.settings.bone_anim_subfolder,
-                        "Bone animations in subfolder",
-                    );
-                    ui.checkbox(
-                        &mut self.settings.mixed_case,
-                        "Mixed-case QC keywords ($ModelName, $BodyGroup...)",
-                    );
-                    ui.checkbox(
-                        &mut self.settings.seqkv_as_sequence,
-                        "Emit all sequences as single-line $sequence (keyvalues always kept via keyvalues block)",
-                    );
-                    ui.checkbox(
-                        &mut self.settings.skin_family_single_line,
-                        "QC skin families on single line ($texturegroup)",
-                    );
-                    ui.separator();
-                    ui.label("Auto-open (command-line) / Drag-and-drop options");
-                    ui.checkbox(&mut self.settings.opt_auto_vpk, "Auto-open VPK");
-                    labeled(ui, "  VPK action (unpack|publish|unknown)", &mut self.settings.opt_auto_vpk_action);
-                    ui.checkbox(&mut self.settings.opt_auto_gma, "Auto-open GMA");
-                    labeled(ui, "  GMA action (unpack|publish|unknown)", &mut self.settings.opt_auto_gma_action);
-                    ui.checkbox(&mut self.settings.opt_auto_fpx, "Auto-open FPX");
-                    ui.checkbox(&mut self.settings.opt_auto_mdl, "Auto-open MDL");
-                    ui.checkbox(&mut self.settings.opt_auto_mdl_preview, "  MDL for Preview");
-                    ui.checkbox(&mut self.settings.opt_auto_mdl_decompile, "  MDL for Decompile");
-                    ui.checkbox(&mut self.settings.opt_auto_mdl_view, "  MDL for View");
-                    labeled(ui, "  MDL action (preview|decompile|view)", &mut self.settings.opt_auto_mdl_action);
-                    ui.checkbox(&mut self.settings.opt_auto_qc, "Auto-open QC");
-                    labeled(ui, "  Folder action (decompile|compile|pack|publish|unpack)", &mut self.settings.opt_auto_folder_action);
-                    labeled(ui, "Drag-drop VPK action", &mut self.settings.opt_drag_vpk_action);
-                    labeled(ui, "Drag-drop GMA action", &mut self.settings.opt_drag_gma_action);
-                    ui.checkbox(&mut self.settings.opt_drag_mdl_preview, "Drag-drop MDL for Preview");
-                    ui.checkbox(&mut self.settings.opt_drag_mdl_decompile, "Drag-drop MDL for Decompile");
-                    ui.checkbox(&mut self.settings.opt_drag_mdl_view, "Drag-drop MDL for View");
-                    labeled(ui, "Drag-drop MDL action", &mut self.settings.opt_drag_mdl_action);
-                    labeled(ui, "Drag-drop folder action", &mut self.settings.opt_drag_folder_action);
-                    ui.separator();
-                    ui.label("Windows context-menu / Open With (persisted selection)");
-                    ui.checkbox(&mut self.settings.opt_ctx_menu, "Integrate context menu items");
-                    ui.checkbox(&mut self.settings.opt_ctx_submenu, "Integrate submenu");
-                    ui.checkbox(&mut self.settings.opt_open_with, "Open With Crowbar");
-                    ui.checkbox(&mut self.settings.opt_open_view_mdl, "View MDL file");
-                    ui.checkbox(&mut self.settings.opt_open_decompile_mdl, "Decompile MDL file");
-                    ui.checkbox(&mut self.settings.opt_open_decompile_folder, "Decompile folder");
-                    ui.checkbox(&mut self.settings.opt_open_decompile_folder_recursive, "Decompile folder and subfolders");
-                    ui.checkbox(&mut self.settings.opt_open_compile_qc, "Compile QC file");
-                    ui.checkbox(&mut self.settings.opt_open_compile_folder, "Compile folder");
-                    ui.checkbox(&mut self.settings.opt_open_compile_folder_recursive, "Compile folder and subfolders");
-                    if ui
-                        .button("Apply file associations (.vpk/.gma/.fpx/.mdl/.qc)")
-                        .clicked()
-                    {
-                        let exe = std::env::current_exe()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|_| "CrowbarRS".to_string());
-                        match crate::shell::apply_file_associations(
-                            &self.settings,
-                            &exe,
-                            None,
-                        ) {
-                            Ok(ops) => {
-                                self.status = format!(
-                                    "Applied {} file-association registry operation(s)",
-                                    ops.len()
-                                )
-                            }
-                            Err(e) => self.status = format!("Error: {:#}", e),
-                        }
-                    }
-                    ui.label(format!(
-                        "Settings file: {}",
-                        crate::settings::settings_path().display()
-                    ));
-                    if ui.button("Save").clicked() {
-                        self.save_settings();
-                    }
-                }
-                Tab::View => {
-                    ui.label("Data Viewer: model information (Crowbar++ View mode)");
-                    ui.horizontal(|ui| {
-                        ui.label("MDL file");
-                        ui.text_edit_singleline(&mut self.input);
-                        ui.label("Override MDL version (0=none)");
-                        ui.text_edit_singleline(&mut self.view_override_version);
-                        if ui.button("Show model information").clicked() {
-                            self.run_info();
-                        }
-                    });
-                    ui.separator();
-                    ui.label("3D preview: drag to orbit, wheel to zoom");
-                    labeled(ui, "SMD file", &mut self.view_smd);
-                    if ui.button("Load SMD").clicked() {
-                        match crate::viewer::load_reference_smd(&PathBuf::from(
-                            self.view_smd.trim(),
-                        )) {
-                            Ok(m) => {
-                                self.status = format!(
-                                    "Loaded {} ({} triangles, radius {:.2})",
-                                    self.view_smd,
-                                    m.tris.len(),
-                                    m.radius
-                                );
-                                self.view_mesh = Some(m);
-                            }
-                            Err(e) => {
-                                self.status = format!("Error loading SMD: {:#}", e);
-                                self.view_mesh = None;
-                            }
-                        }
-                    }
-                    labeled(ui, "Animation SMD", &mut self.view_anim);
-                    if ui.button("Load Anim").clicked() {
-                        match crate::viewer::load_animation_smd(&PathBuf::from(
-                            self.view_anim.trim(),
-                        )) {
-                            Ok(c) => {
-                                self.status = format!(
-                                    "Loaded animation {} ({} frames)",
-                                    self.view_anim,
-                                    c.frames.len()
-                                );
-                                self.view_clip = Some(c);
-                                self.view_frame = 0.0;
-                                self.view_time = 0.0;
-                            }
-                            Err(e) => {
-                                self.status = format!("Error loading anim: {:#}", e);
-                                self.view_clip = None;
-                            }
-                        }
-                    }
-                    if let Some(clip) = &self.view_clip {
-                        let max_frame = (clip.frames.len().saturating_sub(1)) as f32;
-                        ui.checkbox(&mut self.view_playing, "Play animation (30 fps)");
-                        ui.add(
-                            egui::Slider::new(&mut self.view_frame, 0.0..=max_frame)
-                                .text("Frame"),
-                        );
-                        if self.view_playing && clip.frames.len() > 1 {
-                            self.view_time += ctx.input(|i| i.predicted_dt);
-                            let f = (self.view_time * 30.0) as usize
-                                % clip.frames.len();
-                            self.view_frame = f as f32;
-                            ctx.request_repaint_after(Duration::from_millis(33));
-                        }
-                    }
-                    if let Some(mut mesh) = self.view_mesh.clone() {
-                        let draw_tris = match &self.view_clip {
-                            Some(clip) => crate::viewer::skin_frame(
-                                &mesh,
-                                clip,
-                                self.view_frame.round().max(0.0) as usize,
-                            ),
-                            None => mesh.tris.clone(),
-                        };
-                        // Frame the *drawn* pose (animation may move
-                        // the bounds away from the bind center).
-                        {
-                            let mut mn = [f32::INFINITY; 3];
-                            let mut mx = [f32::NEG_INFINITY; 3];
-                            for t in &draw_tris {
-                                for p in t {
-                                    for c in 0..3 {
-                                        mn[c] = mn[c].min(p[c]);
-                                        mx[c] = mx[c].max(p[c]);
-                                    }
-                                }
-                            }
-                            if mn[0].is_finite() {
-                                mesh.center = [
-                                    (mn[0] + mx[0]) / 2.0,
-                                    (mn[1] + mx[1]) / 2.0,
-                                    (mn[2] + mx[2]) / 2.0,
-                                ];
-                                mesh.radius = [
-                                    (mx[0] - mn[0]) / 2.0,
-                                    (mx[1] - mn[1]) / 2.0,
-                                    (mx[2] - mn[2]) / 2.0,
-                                ]
-                                .into_iter()
-                                .fold(0.0f32, f32::max)
-                                .max(0.001);
-                            }
-                        }
-                        if !self.view_textures.contains_key("") {
-                            let white = ctx.load_texture(
-                                "white1x1",
-                                egui::ColorImage::new([1, 1], egui::Color32::WHITE),
-                                egui::TextureOptions::LINEAR,
-                            );
-                            self.view_textures.insert(String::new(), white);
-                        }
-                        for (mat, tex) in &mesh.textures {
-                            if !self.view_textures.contains_key(mat) {
-                                let pixels: Vec<egui::Color32> = tex
-                                    .pixels
-                                    .iter()
-                                    .map(|p| egui::Color32::from_rgb(p[0], p[1], p[2]))
-                                    .collect();
-                                let image = egui::ColorImage {
-                                    size: [tex.width as usize, tex.height as usize],
-                                    pixels,
-                                };
-                                let handle = ctx.load_texture(
-                                    format!("mat-{}", mat),
-                                    image,
-                                    egui::TextureOptions::LINEAR,
-                                );
-                                self.view_textures.insert(mat.clone(), handle);
-                            }
-                        }
-                        draw_mesh_view(
-                            ui,
-                            &draw_tris,
-                            &mesh,
-                            &self.view_textures.clone(),
-                            &mut self.view_yaw,
-                            &mut self.view_pitch,
-                            &mut self.view_zoom,
-                        );
-                    } else {
-                        ui.label("No mesh loaded — pick a decompiled *_reference.smd");
-                    }
-                }
-                _ => {
-                    ui.label(match self.tab {
-                        Tab::Decompile => "Decompile a Source/GoldSrc/Titanfall model (.mdl) to QC + SMD",
-                        Tab::Pack => "Pack a folder into .gma, .vpk or .apk",
-                        Tab::Unpack => "Unpack a .gma, .vpk, .fpx or .apk package",
-                        Tab::View => "Show model information",
-                        _ => unreachable!(),
-                    });
-                    labeled(ui, "Input", &mut self.input);
-                    labeled(ui, "Output", &mut self.output);
-                    if self.tab == Tab::Decompile {
-                        ui.label("Outputs (Crowbar++ Decompile settings)");
-                        ui.checkbox(&mut self.settings.out_qc, "QC file");
-                        ui.checkbox(
-                            &mut self.settings.out_reference_smd,
-                            "Reference mesh SMD (LOD0)",
-                        );
-                        ui.checkbox(&mut self.settings.out_lod_smd, "LOD mesh SMDs");
-                        ui.checkbox(&mut self.settings.out_bone_anim_smd, "Bone animation SMDs");
-                        ui.checkbox(&mut self.settings.out_physics_smd, "Physics mesh SMD");
-                        ui.checkbox(&mut self.settings.out_vta, "Vertex animation VTA files");
-                        ui.checkbox(&mut self.settings.out_texture_bmp, "Texture BMP files");
-                        ui.checkbox(&mut self.settings.out_log, "Decompile log file");
-                        ui.checkbox(
-                            &mut self.settings.remove_path_from_smd_materials,
-                            "Remove path from SMD material names",
-                        );
-                        ui.checkbox(
-                            &mut self.settings.qc_only_changed_materials,
-                            "Only changed materials in $texturegroup",
-                        );
-                        ui.checkbox(
-                            &mut self.settings.qc_include_define_bone_lines,
-                            "Include $definebone lines in QC",
-                        );
-                        ui.checkbox(
-                            &mut self.settings.debug_info_files,
-                            "Debug info files + VMT comments",
-                        );
-                        ui.checkbox(
-                            &mut self.settings.procedural_bones_vrd,
-                            "Procedural bones VRD file",
-                        );
-                        ui.checkbox(
-                            &mut self.settings.declare_sequence_qci,
-                            "DeclareSequence QCI file",
-                        );
-                        ui.checkbox(
-                            &mut self.settings.group_into_qci,
-                            "Group QC into QCI files",
-                        );
-                        ui.checkbox(
-                            &mut self.settings.folder_for_each_model,
-                            "Folder for each model",
-                        );
-                        ui.checkbox(
-                            &mut self.settings.prefix_file_names_with_model_name,
-                            "Prefix mesh file names with model name",
-                        );
-                        ui.checkbox(
-                            &mut self.settings.use_non_valve_uv_conversion,
-                            "Use non-Valve UV conversion",
-                        );
-                        labeled(
-                            ui,
-                            "Decompile output option (work_folder|subfolder)",
-                            &mut self.settings.decompile_output_option,
-                        );
-                        labeled(ui, "Decompile output subfolder", &mut self.settings.decompile_output_subfolder_name);
-                        labeled(ui, "Decompile work path", &mut self.settings.decompile_output_work_path);
-                        ui.horizontal(|ui| {
-                            ui.label("Override MDL version (0=none)");
-                            ui.text_edit_singleline(&mut self.override_version_text);
-                        });
-                        if ui.button("Use output option for Output").clicked() {
-                            let input = PathBuf::from(&self.input);
-                            self.output = crate::settings::resolve_decompile_output(
-                                &input,
-                                None,
-                                &self.settings,
-                            )
-                            .to_string_lossy()
-                            .into_owned();
-                        }
-                    }
-                    if self.tab == Tab::Pack {
-                        ui.checkbox(
-                            &mut self.settings.pack_multi_vpk,
-                            "Multi-file VPK (_dir.vpk + _000.vpk siblings)",
-                        );
-                        if !self.settings.pack_multi_vpk {
-                            labeled(ui, "GMA title (addon.json)", &mut self.settings.pack_gma_title);
-                            labeled(ui, "GMA tags (comma separated)", &mut self.settings.pack_gma_tags);
-                        }
-                        labeled(ui, "Pack options text", &mut self.settings.pack_options_text);
-                        ui.checkbox(
-                            &mut self.settings.pack_ignore_whitelist_warnings,
-                            "Ignore whitelist warnings",
-                        );
-                        ui.checkbox(&mut self.settings.pack_log, "Write pack-log.txt");
-                        // checkbox needs a bool; bind through a temporary
-                        let mut parent_mode =
-                            self.settings.pack_mode.eq_ignore_ascii_case("parent_folder");
-                        if ui
-                            .checkbox(&mut parent_mode, "Parent of child folders (pack each child folder)")
-                            .changed()
-                        {
-                            self.settings.pack_mode = if parent_mode {
-                                "parent_folder".to_string()
-                            } else {
-                                "folder".to_string()
-                            };
-                        }
-                    }
-                    if self.tab == Tab::Unpack {
-                        ui.checkbox(
-                            &mut self.unpack_folder_per_package,
-                            "Unpack into a folder for each package",
-                        );
-                        ui.checkbox(
-                            &mut self.unpack_keep_full_path,
-                            "Keep full path in package",
-                        );
-                        labeled(ui, "Strip path prefix", &mut self.unpack_strip_prefix);
-                        ui.checkbox(&mut self.unpack_log_file, "Write unpack-log.txt");
-                        ui.checkbox(
-                            &mut self.unpack_recursive,
-                            "Folder and subfolders (when Input is a folder)",
-                        );
-                        labeled(
-                            ui,
-                            "Output option (same_folder|subfolder|work_folder|game_addons)",
-                            &mut self.settings.unpack_output_option,
-                        );
-                        labeled(ui, "Output subfolder name", &mut self.settings.unpack_output_subfolder_name);
-                        labeled(ui, "Unpack work path", &mut self.settings.unpack_output_work_path);
-                        if ui.button("Use output option for Output").clicked() {
-                            let input = PathBuf::from(&self.input);
-                            self.output = crate::settings::resolve_unpack_output(
-                                &input,
-                                None,
-                                &self.settings,
-                            )
-                            .to_string_lossy()
-                            .into_owned();
-                        }
-                    }
-                }
-            }
-            let busy = self.pending.is_some();
-            let show_run = !matches!(
-                self.tab,
-                Tab::SetupGames | Tab::Edit | Tab::Patch | Tab::Options | Tab::View | Tab::Update
-            );
-            ui.horizontal(|ui| {
-                if show_run && ui.add_enabled(!busy, egui::Button::new("Run")).clicked() {
-                    match self.tab {
-                        Tab::Decompile => self.run_decompile(),
-                        Tab::View => self.run_info(),
-                        Tab::Unpack => self.run_unpack(),
-                        Tab::Pack => self.run_pack(),
-                        Tab::Compile => self.run_compile(ctx),
-                        Tab::Workshop => self.run_workshop(ctx),
-                        _ => {}
-                    }
-                }
-                if self.tab == Tab::Patch && ui.button("Patch").clicked() {
-                    self.run_patch();
-                }
-                if busy {
-                    ui.spinner();
-                    ui.label("working...");
-                }
-            });
-            ui.separator();
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.label(&self.status);
-            });
-        });
+include!("gui_pages.rs");
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.interact_size = egui::vec2(34.0, 24.0);
+    let v = &mut style.visuals;
+    v.dark_mode = true;
+    v.panel_fill = BG_APP;
+    v.window_fill = BG_PANEL;
+    v.window_stroke = egui::Stroke::new(1.0_f32, BORDER);
+    v.window_rounding = egui::Rounding::same(8.0);
+    v.extreme_bg_color = BG_FIELD;
+    v.faint_bg_color = BG_CARD;
+    v.code_bg_color = BG_FIELD;
+    v.selection.bg_fill = ACCENT_DARK;
+    v.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
+    v.hyperlink_color = ACCENT;
+    v.widgets.noninteractive.bg_fill = BG_CARD;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_MUTED);
+    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(42, 48, 60);
+    v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(37, 43, 54);
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_MAIN);
+    v.widgets.inactive.rounding = egui::Rounding::same(5.0);
+    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(54, 64, 82);
+    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(48, 58, 76);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+    v.widgets.hovered.rounding = egui::Rounding::same(5.0);
+    v.widgets.active.bg_fill = ACCENT;
+    v.widgets.active.weak_bg_fill = ACCENT;
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+    v.widgets.active.rounding = egui::Rounding::same(5.0);
+    v.widgets.open.bg_fill = ACCENT_DARK;
+    v.widgets.open.weak_bg_fill = ACCENT_DARK;
+    v.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+    v.widgets.open.rounding = egui::Rounding::same(5.0);
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.bg_stroke.width = 1.0;
     }
+    ctx.set_style(style);
 }
 
 pub fn launch() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1150.0, 760.0])
-            .with_min_inner_size([900.0, 600.0]),
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([1024.0, 680.0])
+            .with_title(format!("CrowbarRS {}", env!("CARGO_PKG_VERSION"))),
         ..Default::default()
     };
     let _ = eframe::run_native(
         "CrowbarRS",
         options,
         Box::new(|cc| {
-            let ctx = &cc.egui_ctx;
-            let mut style = (*ctx.style()).clone();
-            style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-            style.spacing.button_padding = egui::vec2(12.0, 5.0);
-            style.visuals.panel_fill = egui::Color32::from_rgb(34, 36, 41);
-            style.visuals.window_fill = egui::Color32::from_rgb(34, 36, 41);
-            style.visuals.extreme_bg_color = egui::Color32::from_rgb(22, 23, 27);
-            style.visuals.selection.bg_fill = egui::Color32::from_rgb(52, 105, 175);
-            style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(48, 52, 60);
-            style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(62, 68, 80);
-            ctx.set_style(style);
+            let mut fonts = egui::FontDefinitions::default();
+            egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                family.push("phosphor".into());
+            }
+            cc.egui_ctx.set_fonts(fonts);
+            apply_theme(&cc.egui_ctx);
             Ok(Box::<App>::default())
         }),
     );
