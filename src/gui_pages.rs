@@ -75,7 +75,13 @@ fn pick_dialog(target: PathTarget, current: &str) -> Option<PathBuf> {
         PathTarget::CompileQc | PathTarget::EditQc => {
             dlg = dlg.add_filter("Valve QC", &["qc"]);
         }
-        PathTarget::ViewSmd | PathTarget::ViewAnim => {
+        PathTarget::ViewSmd => {
+            dlg = dlg
+                .add_filter("Source model or SMD", &["mdl", "smd"])
+                .add_filter("Compiled model", &["mdl"])
+                .add_filter("StudioModel SMD", &["smd"]);
+        }
+        PathTarget::ViewAnim => {
             dlg = dlg.add_filter("StudioModel SMD", &["smd"]);
         }
         PathTarget::WsPreview => {
@@ -1143,14 +1149,15 @@ impl App {
         card(ui, ph::CUBE, "3D Preview", |ui| {
             path_field(
                 ui,
-                "Reference SMD",
+                "Model file (MDL) or reference SMD",
                 &mut self.view_smd,
-                "Load a decompiled reference SMD.",
+                "Select a compiled .mdl or a decompiled reference .smd.",
                 PathTarget::ViewSmd,
             );
             ui.horizontal(|ui| {
-                if ui.button(format!("{}  Load SMD", ph::CUBE)).clicked() {
-                    match crate::viewer::load_reference_smd(&PathBuf::from(self.view_smd.trim())) {
+                if ui.button(format!("{}  Load model", ph::CUBE)).clicked() {
+                    let path = PathBuf::from(self.view_smd.trim());
+                    match crate::viewer::load_preview_mesh(&path) {
                         Ok(m) => {
                             self.status = format!(
                                 "Loaded {} ({} triangles, radius {:.2})",
@@ -1161,7 +1168,7 @@ impl App {
                             self.view_mesh = Some(m);
                         }
                         Err(e) => {
-                            self.status = format!("Error loading SMD: {:#}", e);
+                            self.status = format!("Error loading model: {:#}", e);
                             self.view_mesh = None;
                         }
                     }
@@ -1169,7 +1176,7 @@ impl App {
                 if self.view_mesh.is_some() {
                     muted(ui, "Mesh loaded — scroll down to the preview canvas.");
                 } else {
-                    muted(ui, "Select the reference SMD exported by Decompile.");
+                    muted(ui, "Select a .mdl or a decompiled reference .smd.");
                 }
             });
             ui.add_space(6.0);
@@ -1313,7 +1320,7 @@ impl App {
                 ui.add_space(8.0);
                 muted(
                     ui,
-                    "No mesh loaded. Select a decompiled reference SMD and press Load SMD.",
+                    "No mesh loaded. Select a .mdl or reference SMD and press Load model.",
                 );
             }
         });

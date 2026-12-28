@@ -54,10 +54,11 @@ fn parse_mesh(r: &Reader<'_>, mesh_base: usize) -> Result<MeshTris> {
         }
         for chunk in indices.chunks(3) {
             if chunk.len() == 3 {
+                // Crowbar++ writes VTX triangles as k, k+2, k+1.
                 let resolved = [
                     orig.get(chunk[0] as usize).copied().unwrap_or(chunk[0] as u32),
-                    orig.get(chunk[1] as usize).copied().unwrap_or(chunk[1] as u32),
                     orig.get(chunk[2] as usize).copied().unwrap_or(chunk[2] as u32),
+                    orig.get(chunk[1] as usize).copied().unwrap_or(chunk[1] as u32),
                 ];
                 tris.push(resolved);
             }
@@ -138,16 +139,17 @@ pub fn parse107(data: &[u8]) -> Result<Vec<Vec<VtxModel>>> {
                         }
                         for chunk in indices.chunks(3) {
                             if chunk.len() == 3 {
+                                // Crowbar++ writes VTX triangles as k, k+2, k+1.
                                 tris.push([
                                     orig.get(chunk[0] as usize)
                                         .copied()
                                         .unwrap_or(chunk[0] as u32),
-                                    orig.get(chunk[1] as usize)
-                                        .copied()
-                                        .unwrap_or(chunk[1] as u32),
                                     orig.get(chunk[2] as usize)
                                         .copied()
                                         .unwrap_or(chunk[2] as u32),
+                                    orig.get(chunk[1] as usize)
+                                        .copied()
+                                        .unwrap_or(chunk[1] as u32),
                                 ]);
                             }
                         }
@@ -241,10 +243,11 @@ pub fn parse06(data: &[u8]) -> Result<Vec<Vec<VtxModel>>> {
                         }
                         for chunk in indices.chunks(3) {
                             if chunk.len() == 3 {
+                                // Crowbar++ writes VTX triangles as k, k+2, k+1.
                                 tris.push([
                                     orig.get(chunk[0] as usize).copied().unwrap_or(chunk[0] as u32),
-                                    orig.get(chunk[1] as usize).copied().unwrap_or(chunk[1] as u32),
                                     orig.get(chunk[2] as usize).copied().unwrap_or(chunk[2] as u32),
+                                    orig.get(chunk[1] as usize).copied().unwrap_or(chunk[1] as u32),
                                 ]);
                             }
                         }

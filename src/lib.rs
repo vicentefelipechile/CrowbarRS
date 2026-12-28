@@ -23,6 +23,7 @@ pub mod texture;
 pub mod package_entry;
 pub mod packages;
 pub mod reader;
+pub mod render;
 pub mod shell;
 pub mod smd;
 pub mod source_math;

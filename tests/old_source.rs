@@ -297,7 +297,8 @@ fn old_source_v37_parse_and_decompile() {
     let vtx = crowbar_rs::vtx::parse06(&vtx_data).unwrap();
     assert_eq!(vtx.len(), 1);
     let tris = &vtx[0][0].lods[0].meshes[0].tris;
-    assert_eq!(tris, &vec![[0u32, 1, 2]]);
+    // Crowbar++ writes VTX triangle indices in k, k+2, k+1 order.
+    assert_eq!(tris, &vec![[0u32, 2, 1]]);
 
     // Full decompile: QC + reference SMD + legacy animation SMD.
     let out = std::env::temp_dir().join(format!(

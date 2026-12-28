@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use crowbar_rs::{decompile, packages, tools};
+use crowbar_rs::{decompile, packages, render, tools, viewer};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -178,6 +178,39 @@ enum Command {
         /// Extra arguments forwarded to studiomdl
         #[arg(last = true)]
         extra: Vec<String>,
+    },
+    /// Render a model (.mdl or .smd) to a PNG image from the CLI
+    #[command(visible_alias = "view")]
+    Preview {
+        /// Model file (.mdl or .smd)
+        input: PathBuf,
+        /// Output PNG path (default: <model>_preview.png in the current folder)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Image width in pixels
+        #[arg(long, default_value_t = 1024)]
+        width: u32,
+        /// Image height in pixels
+        #[arg(long, default_value_t = 768)]
+        height: u32,
+        /// Horizontal camera angle in radians
+        #[arg(long, default_value_t = 2.4)]
+        yaw: f32,
+        /// Vertical camera angle in radians
+        #[arg(long, default_value_t = 0.35)]
+        pitch: f32,
+        /// Zoom multiplier (1.0 = fit to image)
+        #[arg(long, default_value_t = 1.0)]
+        zoom: f32,
+        /// Optional animation SMD to pose the mesh
+        #[arg(long)]
+        anim: Option<PathBuf>,
+        /// Animation frame to render when --anim is used
+        #[arg(long, default_value_t = 0)]
+        frame: usize,
+        /// Extra root folder searched for materials/ (VTF/VMT)
+        #[arg(long)]
+        textures: Option<PathBuf>,
     },
     /// Print model information (Crowbar++ View mode, text form)
     Info {
@@ -814,6 +847,76 @@ fn run() -> Result<()> {
                     println!("generated auto-LOD: {}", lod.display());
                 }
             }
+            Ok(())
+        }
+        Some(Command::Preview {
+            input,
+            output,
+            width,
+            height,
+            yaw,
+            pitch,
+            zoom,
+            anim,
+            frame,
+            textures,
+        }) => {
+            if let Some(root) = &textures {
+                std::env::set_var("CROWBARRS_TEXTURES", root);
+            }
+            let mesh = viewer::load_preview_mesh(&input)?;
+            let tris = if let Some(anim_path) = &anim {
+                let clip = viewer::load_animation_smd(anim_path)?;
+                if frame >= clip.frames.len() {
+                    anyhow::bail!(
+                        "animation frame {} is out of range ({} frame(s) in {})",
+                        frame,
+                        clip.frames.len(),
+                        anim_path.display()
+                    );
+                }
+                viewer::skin_frame(&mesh, &clip, frame)
+            } else {
+                mesh.tris.clone()
+            };
+            let w = width.clamp(16, 8192);
+            let h = height.clamp(16, 8192);
+            let opts = render::RenderOptions {
+                width: w,
+                height: h,
+                yaw,
+                pitch,
+                zoom,
+            };
+            let image = render::render_mesh(&mesh, &tris, opts);
+            let out_path = output.unwrap_or_else(|| {
+                let stem = input
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "model".to_string());
+                PathBuf::from(format!("{}_preview.png", stem))
+            });
+            render::save_png(&out_path, w, h, &image)?;
+            let mats: std::collections::BTreeSet<&str> = mesh
+                .materials
+                .iter()
+                .map(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .collect();
+            println!("preview: {}", input.display());
+            println!(
+                "  {} triangles, {} bones, {} material(s), {} texture(s) loaded",
+                tris.len(),
+                mesh.parents.len(),
+                mats.len(),
+                mesh.textures.len()
+            );
+            if mesh.textures.is_empty() && !mats.is_empty() {
+                println!(
+                    "  note: no VTF/VMT textures found; rendered with flat material colours (use --textures <root>)"
+                );
+            }
+            println!("  image: {} ({}x{})", out_path.display(), w, h);
             Ok(())
         }
         Some(Command::Info {

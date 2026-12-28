@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 pub struct SmdMesh {
     /// flattened triangles (3 model-space positions each, bind pose)
     pub tris: Vec<[[f32; 3]; 3]>,
+    pub normals: Vec<[[f32; 3]; 3]>,
     pub uv: Vec<[[f32; 2]; 3]>,
     pub weights: Vec<[Vec<(i32, f32)>; 3]>,
     pub materials: Vec<String>,
@@ -217,14 +218,15 @@ pub fn load_reference_smd(path: &Path) -> Result<SmdMesh> {
     let text = std::fs::read_to_string(path)?;
     let mut parents: HashMap<i32, i32> = HashMap::new();
     let mut local: HashMap<i32, ([f32; 3], [f32; 3])> = HashMap::new();
-    let mut raw_tris: Vec<[(i32, [f32; 3], [f32; 2], Vec<(i32, f32)>); 3]> = Vec::new();
+    let mut raw_tris: Vec<[(i32, [f32; 3], [f32; 3], [f32; 2], Vec<(i32, f32)>); 3]> = Vec::new();
+    let mut tri_normals: Vec<[[f32; 3]; 3]> = Vec::new();
     let mut tri_uv: Vec<[[f32; 2]; 3]> = Vec::new();
     let mut tri_weights: Vec<[Vec<(i32, f32)>; 3]> = Vec::new();
     let mut tri_materials: Vec<String> = Vec::new();
     let mut current_material = String::from("default");
     let mut section = "";
     let mut in_first_frame = false;
-    let mut pending: Vec<(i32, [f32; 3], [f32; 2], Vec<(i32, f32)>)> = Vec::new();
+    let mut pending: Vec<(i32, [f32; 3], [f32; 3], [f32; 2], Vec<(i32, f32)>)> = Vec::new();
     for line in text.lines() {
         let t = line.trim();
         if t == "nodes" || t == "skeleton" || t == "triangles" {
@@ -279,6 +281,11 @@ pub fn load_reference_smd(path: &Path) -> Result<SmdMesh> {
                         parts[2].parse::<f32>().unwrap_or(0.0),
                         parts[3].parse::<f32>().unwrap_or(0.0),
                     ];
+                    let n = [
+                        parts[4].parse::<f32>().unwrap_or(0.0),
+                        parts[5].parse::<f32>().unwrap_or(0.0),
+                        parts[6].parse::<f32>().unwrap_or(1.0),
+                    ];
                     let uv = [
                         parts.get(7).and_then(|s| s.parse().ok()).unwrap_or(0.0),
                         parts.get(8).and_then(|s| s.parse().ok()).unwrap_or(0.0),
@@ -297,12 +304,13 @@ pub fn load_reference_smd(path: &Path) -> Result<SmdMesh> {
                     if ws.is_empty() {
                         ws.push((bone, 1.0));
                     }
-                    pending.push((bone, p, uv, ws));
+                    pending.push((bone, p, n, uv, ws));
                     if pending.len() == 3 {
                         raw_tris.push([pending[0].clone(), pending[1].clone(), pending[2].clone()]);
-                        tri_uv.push([pending[0].2, pending[1].2, pending[2].2]);
+                        tri_normals.push([pending[0].2, pending[1].2, pending[2].2]);
+                        tri_uv.push([pending[0].3, pending[1].3, pending[2].3]);
                         tri_weights
-                            .push([pending[0].3.clone(), pending[1].3.clone(), pending[2].3.clone()]);
+                            .push([pending[0].4.clone(), pending[1].4.clone(), pending[2].4.clone()]);
                         tri_materials.push(current_material.clone());
                         pending.clear();
                     }
@@ -342,6 +350,7 @@ pub fn load_reference_smd(path: &Path) -> Result<SmdMesh> {
         }
     }
     let mut mesh = SmdMesh {
+        normals: tri_normals,
         uv: tri_uv,
         weights: tri_weights,
         materials: tri_materials,
@@ -366,6 +375,38 @@ pub fn load_reference_smd(path: &Path) -> Result<SmdMesh> {
     };
     attach_textures(&mut mesh, path);
     Ok(mesh)
+}
+
+/// Resolve a relative path below `root` matching each component
+/// case-insensitively (VMT `$basetexture` names are Windows-style and
+/// Linux filesystems are case-sensitive).
+fn resolve_case_insensitive(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for comp in rel.split(['/', '\\']).filter(|c| !c.is_empty()) {
+        let exact = cur.join(comp);
+        if exact.exists() {
+            cur = exact;
+            continue;
+        }
+        let mut found: Option<PathBuf> = None;
+        if let Ok(entries) = std::fs::read_dir(&cur) {
+            for e in entries.flatten() {
+                if e.file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(comp)
+                {
+                    found = Some(e.path());
+                    break;
+                }
+            }
+        }
+        cur = found?;
+    }
+    if cur.exists() {
+        Some(cur)
+    } else {
+        None
+    }
 }
 
 /// Find and load VTF textures for the mesh materials by searching
@@ -449,10 +490,10 @@ pub fn attach_textures(mesh: &mut SmdMesh, smd_path: &Path) {
                             if let Some(q2) = rest[q1 + 1..].find('"') {
                                 let base = &rest[q1 + 1..q1 + 1 + q2];
                                 for root in &roots {
-                                    let cand = root
-                                        .join("materials")
-                                        .join(format!("{}.vtf", base.replace('\\', "/")));
-                                    if cand.exists() {
+                                    let rel = format!("{}.vtf", base.replace('\\', "/"));
+                                    if let Some(cand) =
+                                        resolve_case_insensitive(&root.join("materials"), &rel)
+                                    {
                                         found = Some(cand);
                                         break;
                                     }
@@ -468,5 +509,59 @@ pub fn attach_textures(mesh: &mut SmdMesh, smd_path: &Path) {
                 mesh.textures.insert(mat, tex);
             }
         }
+    }
+}
+
+struct PreviewTempDir(std::path::PathBuf);
+
+impl Drop for PreviewTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Load a mesh for preview from either an SMD or a compiled MDL.
+/// MDL files are decompiled into a temporary folder (reference mesh
+/// only) and textures are searched from the original model location.
+pub fn load_preview_mesh(input: &Path) -> Result<SmdMesh> {
+    let ext = input
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "smd" => load_reference_smd(input),
+        "mdl" => {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = std::env::temp_dir().join(format!(
+                "crowbarrs-preview-{}-{}",
+                std::process::id(),
+                unique
+            ));
+            let _guard = PreviewTempDir(tmp.clone());
+            let mut ds = crate::settings::Settings::default();
+            ds.out_qc = false;
+            ds.out_reference_smd = true;
+            ds.out_lod_smd = false;
+            ds.out_physics_smd = false;
+            ds.out_vta = false;
+            ds.out_bone_anim_smd = false;
+            ds.out_texture_bmp = false;
+            ds.out_log = false;
+            ds.debug_info = false;
+            ds.debug_info_files = false;
+            ds.folder_for_each_model = false;
+            ds.prefix_file_names_with_model_name = true;
+            let res = crate::decompile::decompile_model_with_settings(input, &tmp, &ds)?;
+            let mut mesh = load_reference_smd(&res.smd_path)?;
+            attach_textures(&mut mesh, input);
+            Ok(mesh)
+        }
+        _ => bail!(
+            "preview expects an .mdl or .smd file, got {}",
+            input.display()
+        ),
     }
 }
