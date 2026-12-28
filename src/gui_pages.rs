@@ -595,6 +595,32 @@ impl App {
                 PathTarget::Executable,
             );
         });
+        card(ui, ph::STACK, "Automatic LODs", |ui| {
+            ui.checkbox(
+                &mut self.settings.compile_auto_lod,
+                "Generate LOD models automatically during compile",
+            );
+            muted(
+                ui,
+                "Creates <name>_lodN.smd from every $model/$bodygroup SMD and appends $lod blocks to a temporary copy of the QC. The source QC is restored unchanged; QCs that already contain $lod are skipped.",
+            );
+            ui.add_space(3.0);
+            let auto_lod = self.settings.compile_auto_lod;
+            ui.add_enabled_ui(auto_lod, |ui| {
+                combo_field(
+                    ui,
+                    "auto_lod_levels",
+                    "Generated LOD levels",
+                    &mut self.settings.compile_auto_lod_levels,
+                    &[
+                        ("1", "1 LOD  (~50% triangles, switch 14)"),
+                        ("2", "2 LODs (~50% / ~25%, switch 14 / 28)"),
+                        ("3", "3 LODs (~50% / ~25% / ~12%, switch 14 / 28 / 50)"),
+                    ],
+                    "",
+                );
+            });
+        });
         card(ui, ph::GEAR, "Compiler options", |ui| {
             text_field(ui, "Additional options text", &mut self.settings.compile_options_text, "Passed to studiomdl after CrowbarRS flags.");
             ui.columns(2, |cols| {

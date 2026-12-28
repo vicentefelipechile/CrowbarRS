@@ -37,6 +37,8 @@ fn compile_options_args_log_and_definebones() {
         define_bones_overwrite_qci: false,
         define_bones_modify_qc: false,
         qci_file_name: "MyBones".to_string(),
+        auto_lod: false,
+        auto_lod_levels: 2,
     };
     let out = compile_qc_with_options(&qc, None, None, Some(&fake), &[], &opts).unwrap();
     for expect in [
@@ -81,6 +83,8 @@ fn compile_options_args_log_and_definebones() {
         define_bones_overwrite_qci: false,
         define_bones_modify_qc: false,
         qci_file_name: String::new(),
+        auto_lod: false,
+        auto_lod_levels: 2,
     };
     let qc2 = root.join("plain.qc");
     std::fs::write(&qc2, b"x").unwrap();

@@ -1,9 +1,15 @@
-name: Release
+name: Build & Release
 
 on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag/version to build (for example v0.2.0)"
+        required: true
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -91,20 +97,29 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          echo "Release tag: ${TAG}"
           find dist -type f -print
           mapfile -d '' files < <(find dist -type f -print0)
           if [ "${#files[@]}" -eq 0 ]; then
             echo "No release artifacts found in dist/"
             exit 1
           fi
-          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" "${files[@]}" \
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${files[@]}" \
               --repo "${GITHUB_REPOSITORY}" --clobber
-          else
-            gh release create "${GITHUB_REF_NAME}" "${files[@]}" \
+          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            gh release create "${TAG}" "${files[@]}" \
               --repo "${GITHUB_REPOSITORY}" \
-              --title "${GITHUB_REF_NAME}" \
+              --title "${TAG}" \
+              --target "${GITHUB_SHA}" \
+              --generate-notes
+          else
+            gh release create "${TAG}" "${files[@]}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${TAG}" \
               --generate-notes
           fi

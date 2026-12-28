@@ -1,4 +1,5 @@
 pub mod anim;
+pub mod autolod;
 pub mod binding;
 pub mod decompile;
 pub mod filemanager;

@@ -40,6 +40,8 @@ pub struct CompileOptions {
     pub define_bones_overwrite_qci: bool,
     pub define_bones_modify_qc: bool,
     pub qci_file_name: String,
+    pub auto_lod: bool,
+    pub auto_lod_levels: u32,
 }
 
 impl Default for CompileOptions {
@@ -54,6 +56,8 @@ impl Default for CompileOptions {
             define_bones_overwrite_qci: false,
             define_bones_modify_qc: false,
             qci_file_name: "DefineBones".to_string(),
+            auto_lod: false,
+            auto_lod_levels: 2,
         }
     }
 }
@@ -85,6 +89,7 @@ pub struct CompileOutcome {
     pub output: String,
     pub qci_path: Option<PathBuf>,
     pub log_path: Option<PathBuf>,
+    pub auto_lod_files: Vec<PathBuf>,
 }
 
 /// Crowbar++ Compile mode: front-end over studiomdl (configured tool,
@@ -185,17 +190,35 @@ pub fn compile_qc_with_options(
     }
     cmd.args(&opt_args);
     cmd.args(extra);
+    // Auto-LOD generation rewrites a temporary QC in place and simplifies
+    // every model SMD to <name>_lodN.smd. The original QC is restored after
+    // the compiler exits, on success or failure.
+    let original_qc = std::fs::read_to_string(qc).ok();
+    let mut working_qc = original_qc.clone();
+    let mut auto_lod_files: Vec<PathBuf> = Vec::new();
+    if opts.auto_lod {
+        if let Some(orig) = &original_qc {
+            let res = crate::autolod::generate_auto_lod_for_qc(qc, orig, opts.auto_lod_levels)?;
+            auto_lod_files = res.generated;
+            if !res.skipped {
+                working_qc = Some(res.qc_text);
+            }
+        }
+    }
     // Linux studiomdl++ needs forward slashes in $modelname. It also
     // derives the model name from the QC file name, so the normalized
     // QC must keep the original path: swap content, compile, restore.
-    let mut restore_qc: Option<String> = None;
     if cfg!(unix) {
-        if let Ok(text) = std::fs::read_to_string(qc) {
-            if let Some(fixed) = normalize_modelname_slashes(&text) {
-                if std::fs::write(qc, &fixed).is_ok() {
-                    restore_qc = Some(text);
-                }
+        if let Some(text) = &working_qc {
+            if let Some(fixed) = normalize_modelname_slashes(text) {
+                working_qc = Some(fixed);
             }
+        }
+    }
+    let mut restore_qc: Option<String> = None;
+    if let (Some(orig), Some(work)) = (&original_qc, &working_qc) {
+        if work != orig && std::fs::write(qc, work).is_ok() {
+            restore_qc = Some(orig.clone());
         }
     }
     cmd.arg(qc);
@@ -230,6 +253,7 @@ pub fn compile_qc_with_options(
         output: combined.clone(),
         qci_path: None,
         log_path: None,
+        auto_lod_files,
     };
     if opts.log_file {
         std::fs::create_dir_all(qc_dir)?;

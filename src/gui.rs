@@ -541,6 +541,14 @@ impl App {
             define_bones_overwrite_qci: self.settings.compile_define_bones_overwrite_qci,
             define_bones_modify_qc: self.settings.compile_define_bones_modify_qc,
             qci_file_name: self.settings.compile_qci_file_name.clone(),
+            auto_lod: self.settings.compile_auto_lod,
+            auto_lod_levels: self
+                .settings
+                .compile_auto_lod_levels
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(2)
+                .clamp(1, 3),
         };
         let recursive = self.settings.compile_recursive;
         let settings_for_folder = self.settings.clone();
@@ -557,10 +565,20 @@ impl App {
                     &settings_for_folder,
                 )
                 .map_err(|e| format!("{:#}", e))?;
+                let lod_files: usize = results
+                    .iter()
+                    .map(|(_, o)| o.auto_lod_files.len())
+                    .sum();
+                let lod_msg = if lod_files > 0 {
+                    format!("; {} auto-LOD SMD(s) generated", lod_files)
+                } else {
+                    String::new()
+                };
                 return Ok(format!(
-                    "Compiled {} QC file(s) from {}",
+                    "Compiled {} QC file(s) from {}{}",
                     results.len(),
-                    qc.display()
+                    qc.display(),
+                    lod_msg
                 ));
             }
             let outcome =
@@ -572,6 +590,12 @@ impl App {
             }
             if let Some(l) = outcome.log_path {
                 msg.push_str(&format!("; log: {}", l.display()));
+            }
+            if !outcome.auto_lod_files.is_empty() {
+                msg.push_str(&format!(
+                    "; {} auto-LOD SMD(s) generated",
+                    outcome.auto_lod_files.len()
+                ));
             }
             Ok(msg)
         });

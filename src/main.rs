@@ -157,6 +157,12 @@ enum Command {
         /// DefineBones QCI file name (default: DefineBones)
         #[arg(long)]
         qci_file: Option<String>,
+        /// Auto-generate LOD SMDs and inject $lod blocks while compiling
+        #[arg(long)]
+        auto_lod: bool,
+        /// Number of automatic LOD levels (1-3, default from settings)
+        #[arg(long)]
+        auto_lod_levels: Option<u32>,
         /// Output path option: game_models_folder, work_folder, subfolder
         #[arg(long)]
         output_option: Option<String>,
@@ -699,6 +705,8 @@ fn run() -> Result<()> {
             define_bones_overwrite,
             define_bones_modify_qc,
             qci_file,
+            auto_lod,
+            auto_lod_levels,
             output_option,
             output_subfolder,
             work_path,
@@ -743,6 +751,10 @@ fn run() -> Result<()> {
                 define_bones_modify_qc: define_bones_modify_qc
                     || s.compile_define_bones_modify_qc,
                 qci_file_name: qci_file.unwrap_or_else(|| s.compile_qci_file_name.clone()),
+                auto_lod: auto_lod || s.compile_auto_lod,
+                auto_lod_levels: auto_lod_levels
+                    .unwrap_or_else(|| s.compile_auto_lod_levels.parse().unwrap_or(2))
+                    .clamp(1, 3),
             };
             if compile_dir {
                 let results = tools::compile_folder_with_options(
@@ -772,6 +784,9 @@ fn run() -> Result<()> {
                     if let Some(l) = out.log_path {
                         println!("wrote compile log: {}", l.display());
                     }
+                    for lod in &out.auto_lod_files {
+                        println!("generated auto-LOD: {}", lod.display());
+                    }
                     let _ = q;
                 }
             } else {
@@ -794,6 +809,9 @@ fn run() -> Result<()> {
                 }
                 if let Some(l) = out.log_path {
                     println!("wrote compile log: {}", l.display());
+                }
+                for lod in &out.auto_lod_files {
+                    println!("generated auto-LOD: {}", lod.display());
                 }
             }
             Ok(())
