@@ -523,7 +523,11 @@ namespace lzham
       if (!max_code_size)
       {
          uint table_size = get_generate_huffman_codes_table_size();
+#if defined(_MSC_VER)
+         void *pTables = _alloca(table_size);
+#else
          void *pTables = alloca(table_size);
+#endif
 
          uint total_freq = 0;                  
          status = generate_huffman_codes(pTables, m_total_syms, &m_sym_freq[0], &m_code_sizes[0], max_code_size, total_freq);

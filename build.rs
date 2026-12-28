@@ -18,6 +18,11 @@ fn main() {
         "lzham_vector.cpp",
     ];
     let mut build = cc::Build::new();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // MSVC does not predefine WIN32; lzham uses it to select its
+        // Win32/Win64 implementation (versions with MSVC support).
+        build.define("WIN32", "1");
+    }
     build
         .cpp(true)
         .include("vendor/lzham/include")
