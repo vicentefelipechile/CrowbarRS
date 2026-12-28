@@ -882,7 +882,7 @@ fn draw_mesh_view(
     painter.rect_stroke(
         rect,
         4.0,
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 70, 80)),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(70, 70, 80)),
     );
     let (sy, cy) = yaw.sin_cos();
     let (sp, cp) = pitch.sin_cos();

@@ -160,7 +160,7 @@ pub fn resolve_drop_path(
         ".mdl" => {
             let mut values: Vec<(String, String)> = Vec::new();
             let mut push = |k: &str| values.push((k.to_string(), path_s.clone()));
-            let mut drag_setup = |values: &mut Vec<(String, String)>| {
+            let drag_setup = |values: &mut Vec<(String, String)>| {
                 if settings.opt_drag_mdl_preview {
                     values.push(("preview_mdl".to_string(), path_s.clone()));
                 }

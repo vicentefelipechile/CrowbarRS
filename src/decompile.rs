@@ -377,6 +377,7 @@ impl Round6 for &f64 {
 /// Flex rule expression evaluation following Common.GetFlexRule in the
 /// decompiled Crowbar++ (ops 1-8, 13-16). Returns None for unsupported
 /// ops (17+ are DMX approximations in the ++).
+#[allow(dead_code)]
 fn flex_rule_expression(mdl: &Mdl, rule: &FlexRule) -> Option<String> {
     #[derive(Clone)]
     struct E(String, i32);
@@ -898,9 +899,6 @@ pub fn decompile_model_with_settings(
                 .map(|m| m.len())
                 .unwrap_or(0),
         );
-        let bp_name = mdl_bp
-            .map(|b| b.name.clone())
-            .unwrap_or_else(|| format!("bodygroup{}", bi));
         let mut refs = Vec::new();
         let mut bp_vertex_start: i32 = 0;
         for mi in 0..slots.max(1) {
@@ -1561,12 +1559,6 @@ pub fn decompile_model_with_settings(
                             ""
                         };
                         if let Some(_partner) = &fr.partner_name {
-                            let short = fr
-                                .name
-                                .strip_suffix(|_c: char| true)
-                                .unwrap_or(&fr.name);
-                            let short = &fr.name[..fr.name.len().saturating_sub(1)];
-                            let _ = short;
                             qc.push_str(&format!(
                                 "\t\t{}flexpair \"{}\" 1 frame {}\n",
                                 prefix,

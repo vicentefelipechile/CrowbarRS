@@ -717,7 +717,7 @@ fn run() -> Result<()> {
             }
             let compile_dir = qc.is_dir();
             let recursive = recursive || s.compile_recursive;
-            let mut opts = tools::CompileOptions {
+            let opts = tools::CompileOptions {
                 options_text: if options.is_empty() {
                     s.compile_options_text.clone()
                 } else {

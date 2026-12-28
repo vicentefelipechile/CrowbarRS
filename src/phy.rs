@@ -1,6 +1,6 @@
 use crate::mdl::Mdl;
 use crate::reader::Reader;
-use anyhow::{bail, Result};
+use anyhow::Result;
 use std::fmt::Write as _;
 
 #[derive(Debug, Clone)]
@@ -155,13 +155,6 @@ impl Phy {
         }
         // editparams key-values live in the text tail after the solids
         if solid_end_of(&phy, data).is_some() {
-            let tail_start = phy
-                .solids
-                .iter()
-                .map(|s| 0usize)
-                .last()
-                .unwrap_or(0);
-            let _ = tail_start;
             parse_editparams(&data[solid_end_global(data, solid_count)..], &mut phy);
         }
         Ok(phy)

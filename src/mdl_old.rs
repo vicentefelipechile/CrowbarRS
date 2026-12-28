@@ -598,7 +598,7 @@ pub fn parse_legacy(data: &[u8], mdl: &mut Mdl) -> Result<()> {
             let mut anim_index_abs = 0usize;
             let mut direct_anim_index: i32 = -1;
             let mut kv = String::new();
-            let mut next = base + 188;
+            let next: usize;
             if ver == 37 {
                 let gs0 = r.i32_at(base + 64);
                 let gs1 = r.i32_at(base + 68);
