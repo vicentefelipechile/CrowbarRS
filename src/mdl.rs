@@ -710,7 +710,9 @@ impl Mdl {
                 }
                 let off = r.i32_at(at);
                 if off != 0 {
-                    let p = r.cstr_at(((at as i32) + off) as usize);
+                    // MDL texture-path index entries are ABSOLUTE file offsets
+                    // (Crowbar++ ReadTexturePaths seeks to num2 directly).
+                    let p = r.cstr_at(off as usize);
                     if !p.is_empty() {
                         mdl.texture_paths.push(p);
                     }
