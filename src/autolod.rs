@@ -158,23 +158,6 @@ fn write_smd(doc: &SmdDoc) -> String {
     out
 }
 
-fn replace_vertex_position(line: &str, pos: [f32; 3]) -> String {
-    let toks: Vec<&str> = line.split_whitespace().collect();
-    let mut out = String::new();
-    for (i, t) in toks.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        match i {
-            1 => out.push_str(&format!("{:.6}", pos[0])),
-            2 => out.push_str(&format!("{:.6}", pos[1])),
-            3 => out.push_str(&format!("{:.6}", pos[2])),
-            _ => out.push_str(t),
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // Quadric error metric (QEM) edge-collapse decimation.
 //
@@ -224,29 +207,6 @@ fn quadric_error(q: &[f64; Q_LEN], p: [f64; 3]) -> f64 {
         + q[9]
 }
 
-fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
-    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
-        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
-        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let inv = 1.0 / det;
-    let x = (b[0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
-        - a[0][1] * (b[1] * a[2][2] - a[1][2] * b[2])
-        + a[0][2] * (b[1] * a[2][1] - a[1][1] * b[2]))
-        * inv;
-    let y = (a[0][0] * (b[1] * a[2][2] - a[1][2] * b[2])
-        - b[0] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
-        + a[0][2] * (a[1][0] * b[2] - b[1] * a[2][0]))
-        * inv;
-    let z = (a[0][0] * (a[1][1] * b[2] - b[1] * a[2][1])
-        - a[0][1] * (a[1][0] * b[2] - b[1] * a[2][0])
-        + b[0] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]))
-        * inv;
-    Some([x, y, z])
-}
-
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -278,17 +238,21 @@ struct QVert {
     faces: Vec<usize>,
     alive: bool,
     version: u32,
+    /// Original SMD vertex line (position + normal/UV/bone weights) used
+    /// when this vertex appears in an LOD face. Keeping the exact source
+    /// line makes LOD vertices a subset of the base model vertex pool.
+    line: String,
 }
 
 struct QFace {
     material: String,
-    lines: [String; 3],
 }
 
 struct QFaceState {
     face: QFace,
     v: [usize; 3],
     normal: [f64; 3],
+    mat_id: usize,
     alive: bool,
 }
 
@@ -337,6 +301,20 @@ fn face_normal(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> Option<([f64; 3], f6
     Some((n, area2 * 0.5))
 }
 
+fn vertex_attr_key(line: &str) -> String {
+    let t: Vec<&str> = line.split_whitespace().collect();
+    if t.len() <= 4 {
+        return line.to_string();
+    }
+    let mut key = String::with_capacity(line.len());
+    key.push_str(t[0]);
+    for tok in &t[4..] {
+        key.push(' ');
+        key.push_str(tok);
+    }
+    key
+}
+
 fn simplify_with_qem(doc: &SmdDoc, ratio: f32) -> SmdDoc {
     let orig_faces = doc.tris.len();
     if orig_faces < 8 || ratio >= 0.999 {
@@ -351,7 +329,12 @@ fn simplify_with_qem(doc: &SmdDoc, ratio: f32) -> SmdDoc {
     }
 
     let mut verts: Vec<QVert> = Vec::new();
-    let mut weld: HashMap<[i64; 3], usize> = HashMap::new();
+    // Weld per material AND full vertex attributes (normal/UV/bone weights).
+    // Separate materials, UV seams, hard edges and bone-weight seams stay
+    // disconnected so QEM can never merge unrelated corners or consume a
+    // decal/accessory mesh that overlaps in space.
+    let mut weld: HashMap<(usize, [i64; 3], String), usize> = HashMap::new();
+    let mut material_ids: HashMap<String, usize> = HashMap::new();
     let mut faces: Vec<QFaceState> = Vec::with_capacity(orig_faces);
 
     let key_of = |p: [f32; 3]| -> [i64; 3] {
@@ -363,10 +346,15 @@ fn simplify_with_qem(doc: &SmdDoc, ratio: f32) -> SmdDoc {
     };
 
     for tri in &doc.tris {
+        let next_mat = material_ids.len();
+        let mat_id = *material_ids
+            .entry(tri.material.clone())
+            .or_insert(next_mat);
         let mut ids = [0usize; 3];
         let mut ok = true;
         for k in 0..3 {
-            let key = key_of(tri.pos[k]);
+            let attr = vertex_attr_key(&tri.verts[k]);
+            let key = (mat_id, key_of(tri.pos[k]), attr);
             let id = match weld.get(&key) {
                 Some(&id) => id,
                 None => {
@@ -382,6 +370,7 @@ fn simplify_with_qem(doc: &SmdDoc, ratio: f32) -> SmdDoc {
                         faces: Vec::new(),
                         alive: true,
                         version: 0,
+                        line: tri.verts[k].clone(),
                     });
                     id
                 }
@@ -411,10 +400,10 @@ fn simplify_with_qem(doc: &SmdDoc, ratio: f32) -> SmdDoc {
         faces.push(QFaceState {
             face: QFace {
                 material: tri.material.clone(),
-                lines: tri.verts.clone(),
             },
             v: ids,
             normal,
+            mat_id,
             alive: true,
         });
         for &id in &ids {
@@ -425,6 +414,13 @@ fn simplify_with_qem(doc: &SmdDoc, ratio: f32) -> SmdDoc {
         return doc.clone();
     }
     let alive_start = faces.len();
+    let mat_count = material_ids.len();
+    let mut orig_mat_faces = vec![0usize; mat_count];
+    let mut alive_mat_faces = vec![0usize; mat_count];
+    for f in &faces {
+        orig_mat_faces[f.mat_id] += 1;
+        alive_mat_faces[f.mat_id] += 1;
+    }
 
     // Face plane quadrics (area weighted) + boundary edge quadrics.
     let mut edge_faces: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
@@ -539,60 +535,38 @@ fn simplify_with_qem(doc: &SmdDoc, ratio: f32) -> SmdDoc {
         if !edge_exists(a, b, verts, faces) {
             return None;
         }
-        let pa = verts[a].pos;
-        let pb = verts[b].pos;
         let mut q = [0.0f64; Q_LEN];
         for i in 0..Q_LEN {
             q[i] = verts[a].q[i] + verts[b].q[i];
         }
-        let aa = [
-            [q[0], q[1], q[2]],
-            [q[1], q[4], q[5]],
-            [q[2], q[5], q[7]],
-        ];
-        let bb = [-q[3], -q[6], -q[8]];
-        let mid = [
-            (pa[0] + pb[0]) * 0.5,
-            (pa[1] + pb[1]) * 0.5,
-            (pa[2] + pb[2]) * 0.5,
-        ];
-        let mut cand_pts = vec![pa, pb, mid];
-        if let Some(opt) = solve_3x3(aa, bb) {
-            if opt.iter().all(|v| v.is_finite()) {
-                let elen = norm3(sub3(pb, pa));
-                let lo = [
-                    pa[0].min(pb[0]) - elen,
-                    pa[1].min(pb[1]) - elen,
-                    pa[2].min(pb[2]) - elen,
-                ];
-                let hi = [
-                    pa[0].max(pb[0]) + elen,
-                    pa[1].max(pb[1]) + elen,
-                    pa[2].max(pb[2]) + elen,
-                ];
-                if (0..3).all(|k| opt[k] >= lo[k] && opt[k] <= hi[k]) {
-                    cand_pts.push(opt);
-                }
-            }
-        }
-        let mut best: Option<(f64, [f64; 3])> = None;
-        for p in cand_pts {
-            if !valid_collapse(a, b, p, verts, faces) || !valid_collapse(b, a, p, verts, faces) {
+        // Subset LOD: the collapsed vertex must land on one of the existing
+        // endpoints and keep that endpoint's exact vertex data. This keeps
+        // every LOD vertex in the base vertex pool, so studiomdl's per-model
+        // vertex total (base + LODs) stays at the base count and high-poly
+        // models do not exceed MAXSTUDIOVERTS when LODs are added.
+        let mut best: Option<(f64, usize, usize, [f64; 3])> = None;
+        for (keep, remove) in [(a, b), (b, a)] {
+            let p = verts[keep].pos;
+            if !valid_collapse(remove, keep, p, verts, faces)
+                || !valid_collapse(keep, remove, p, verts, faces)
+            {
                 continue;
             }
             let e = quadric_error(&q, p).max(0.0);
-            if best.map(|(be, _)| e < be).unwrap_or(true) {
-                best = Some((e, p));
+            let better = match best {
+                None => true,
+                Some((be, bkeep, _, _)) => {
+                    e < be - 1e-12
+                        || ((e - be).abs() <= 1e-12
+                            && (verts[keep].faces.len(), keep)
+                                > (verts[bkeep].faces.len(), bkeep))
+                }
+            };
+            if better {
+                best = Some((e, keep, remove, p));
             }
         }
-        let (cost, pos) = best?;
-        // Collapse into the vertex with more incident faces (ties: higher id
-        // keeps vertices stable) but evaluate both directions' flips.
-        let (keep, remove) = if verts[a].faces.len() >= verts[b].faces.len() {
-            (a, b)
-        } else {
-            (b, a)
-        };
+        let (cost, keep, remove, pos) = best?;
         Some(Candidate {
             cost,
             a,
@@ -630,33 +604,46 @@ fn simplify_with_qem(doc: &SmdDoc, ratio: f32) -> SmdDoc {
     while alive_faces > target {
         let Some(c) = heap.pop() else { break };
         popped += 1;
-        if c.va != verts[c.a].version || c.vb != verts[c.b].version {
-            skipped += 1;
+        if !verts[c.a].alive || !verts[c.b].alive {
             continue;
         }
-        if !verts[c.a].alive || !verts[c.b].alive {
+        if c.va != verts[c.a].version || c.vb != verts[c.b].version {
+            skipped += 1;
             continue;
         }
         if !edge_exists(c.a, c.b, &verts, &faces) {
             continue;
         }
-        let keep = c.keep;
-        let remove = c.remove;
-        // Re-validate with current state (positions/quadrics may have changed).
+        // Recompute with the current positions/normals/quadrics; the queued
+        // candidate may be from before a neighboring face changed.
         let Some(cur) = compute_candidate(c.a, c.b, &verts, &faces) else {
             skipped += 1;
             continue;
         };
-        let _ = cur;
-        if !valid_collapse(remove, keep, c.pos, &verts, &faces)
-            || !valid_collapse(keep, remove, c.pos, &verts, &faces)
-        {
-            // Retry with freshly computed candidate (vertex versions could be
-            // unchanged if only quadrics changed, which is rare).
+        let keep = cur.keep;
+        let remove = cur.remove;
+        // Never collapse the last few triangles of a material (trim, decal,
+        // eyes, accessories...). Keep at least 4 (or all if fewer exist).
+        let mut killed_by_mat = vec![0usize; mat_count];
+        for &fid in &verts[remove].faces {
+            let f = &faces[fid];
+            if f.alive && f.v.contains(&keep) {
+                killed_by_mat[f.mat_id] += 1;
+            }
+        }
+        let mut material_ok = true;
+        for m in 0..mat_count {
+            let min_faces = orig_mat_faces[m].min(4);
+            if alive_mat_faces[m].saturating_sub(killed_by_mat[m]) < min_faces {
+                material_ok = false;
+                break;
+            }
+        }
+        if !material_ok {
             continue;
         }
 
-        verts[keep].pos = c.pos;
+        verts[keep].pos = cur.pos;
         let removed_q = verts[remove].q;
         quadric_add(&mut verts[keep].q, &removed_q);
         verts[remove].alive = false;
@@ -686,6 +673,8 @@ fn simplify_with_qem(doc: &SmdDoc, ratio: f32) -> SmdDoc {
             if dup {
                 faces[fid].alive = false;
                 alive_faces = alive_faces.saturating_sub(1);
+                alive_mat_faces[faces[fid].mat_id] =
+                    alive_mat_faces[faces[fid].mat_id].saturating_sub(1);
             } else {
                 faces[fid].alive = true;
                 verts[keep].faces.push(fid);
@@ -706,36 +695,37 @@ fn simplify_with_qem(doc: &SmdDoc, ratio: f32) -> SmdDoc {
                 }
             }
         }
-        // Push updated edges around keep, bump neighbor versions so stale
-        // queued candidates are ignored.
-        let keep_faces = verts[keep].faces.clone();
-        let mut neighbors: Vec<usize> = Vec::new();
-        for &fid in &keep_faces {
-            let f = &faces[fid];
-            if !f.alive {
-                continue;
-            }
-            for &v in &f.v {
-                if v != keep && verts[v].alive && !neighbors.contains(&v) {
-                    neighbors.push(v);
-                }
-            }
-        }
-        for &nb in &neighbors {
-            verts[nb].version = verts[nb].version.wrapping_add(1);
-        }
         // Deduplicate keep's face list to keep iteration bounded.
         {
             let mut seen = HashSet::new();
             verts[keep].faces.retain(|&fid| seen.insert(fid));
         }
-        for nb in neighbors {
-            if let Some(nc) = compute_candidate(keep, nb, &verts, &faces) {
+        // Bump keep/remove versions so stale queued entries for edges that
+        // touched the moved vertex are skipped. Neighbors keep their version:
+        // their edges remain in the heap and are recomputed fresh when popped.
+        // Re-queue all edges of the modified faces around keep (not just
+        // keep-neighbor edges) so opposite edges are not permanently lost.
+        let mut edges_to_push: HashSet<(usize, usize)> = HashSet::new();
+        for fid in verts[keep].faces.clone() {
+            let f = &faces[fid];
+            if !f.alive {
+                continue;
+            }
+            for e in 0..3 {
+                let i0 = f.v[e];
+                let i1 = f.v[(e + 1) % 3];
+                if !verts[i0].alive || !verts[i1].alive {
+                    continue;
+                }
+                let key = if i0 < i1 { (i0, i1) } else { (i1, i0) };
+                edges_to_push.insert(key);
+            }
+        }
+        for (a, b) in edges_to_push {
+            if let Some(nc) = compute_candidate(a, b, &verts, &faces) {
                 heap.push(nc);
             }
         }
-        // Faces that referenced remove now reference keep; their other
-        // neighbor pairs also changed, queue edges around them as needed.
         let _ = &mut edges_seen;
     }
 
@@ -764,10 +754,13 @@ fn simplify_with_qem(doc: &SmdDoc, ratio: f32) -> SmdDoc {
                 verts[f.v[2]].pos[2] as f32,
             ],
         ];
+        // Subset LOD: reuse the exact source vertex lines (position and
+        // attributes) so studiomdl can deduplicate every LOD vertex against
+        // the base mesh instead of adding new vertices per LOD.
         let verts_out = [
-            replace_vertex_position(&f.face.lines[0], p[0]),
-            replace_vertex_position(&f.face.lines[1], p[1]),
-            replace_vertex_position(&f.face.lines[2], p[2]),
+            verts[f.v[0]].line.clone(),
+            verts[f.v[1]].line.clone(),
+            verts[f.v[2]].line.clone(),
         ];
         out_tris.push(SmdTri {
             material: f.face.material.clone(),
@@ -1063,6 +1056,32 @@ pub fn generate_auto_lod_for_qc(
     generate_auto_lod_for_qc_with_distances(qc, qc_text, levels, &default_lod_distances())
 }
 
+/// studiomdl++ packs VTX index stream offsets in signed 24-bit fields; a
+/// model whose base + LOD geometry exceeds roughly 699k triangles aborts
+/// with "int24 conversion out of range". Keep a safety margin by scaling the
+/// default LOD ratios down for very large QCs while leaving normal models at
+/// the configured 0.68/0.42/0.26 defaults.
+const MAX_LOD_TOTAL_TRIS: usize = 650_000;
+const DEFAULT_LOD_RATIOS: [f32; 3] = [0.68, 0.42, 0.26];
+
+fn lod_ratios_for_budget(base_tris: usize, levels: u32) -> [f32; 3] {
+    let mut ratios = DEFAULT_LOD_RATIOS;
+    let n = levels.clamp(1, 3) as usize;
+    let sum: f32 = ratios[..n].iter().sum();
+    if base_tris == 0 || sum <= 0.0 {
+        return ratios;
+    }
+    let budget = MAX_LOD_TOTAL_TRIS.saturating_sub(base_tris) as f64;
+    let desired = base_tris as f64 * sum as f64;
+    if desired > budget && desired > 0.0 {
+        let factor = (budget / desired).clamp(0.02, 1.0) as f32;
+        for r in ratios.iter_mut().take(n) {
+            *r *= factor;
+        }
+    }
+    ratios
+}
+
 pub fn generate_auto_lod_for_qc_with_distances(
     qc: &Path,
     qc_text: &str,
@@ -1101,7 +1120,13 @@ pub fn generate_auto_lod_for_qc_with_distances(
         );
     }
     let levels = levels.clamp(1, 3);
-    let ratios: [f32; 3] = [0.68, 0.42, 0.26];
+    let mut base_tris = 0usize;
+    for mref in &scan.refs {
+        if let Ok(doc) = parse_smd(&mref.path) {
+            base_tris += doc.tris.len();
+        }
+    }
+    let ratios = lod_ratios_for_budget(base_tris, levels);
     let mut lod_distances: [f32; 3] = DEFAULT_LOD_DISTANCES;
     for (i, slot) in lod_distances.iter_mut().enumerate() {
         if let Some(v) = distances.get(i) {
@@ -1243,6 +1268,56 @@ mod tests {
         let reparsed = parse_smd(&lod_path).unwrap();
         assert_eq!(reparsed.tris.len(), lod.tris.len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simplify_reaches_target_and_preserves_small_materials() {
+        let dir = std::env::temp_dir().join(format!("crowbarrs-autolod-mat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let smd = sample_smd();
+        let decal = "decal\n\
+0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 1 0 1.0\n\
+0 1.0 0.0 0.0 0.0 0.0 1.0 0.1 0.0 1 0 1.0\n\
+0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 0.1 1 0 1.0\n";
+        let mut smd2 = smd;
+        let end_pos = smd2.rfind("end\n").unwrap();
+        smd2.insert_str(end_pos, decal);
+        let smd_path = dir.join("multi.smd");
+        std::fs::write(&smd_path, smd2).unwrap();
+        let doc = parse_smd(&smd_path).unwrap();
+        assert_eq!(doc.tris.len(), 33);
+        let lod = simplify_doc(&doc, 0.42);
+        let decal_count = lod.tris.iter().filter(|t| t.material == "decal").count();
+        let body_count = lod.tris.iter().filter(|t| t.material == "mat").count();
+        assert_eq!(decal_count, 1, "single-triangle material must survive");
+        assert!(body_count > 0);
+        assert!(
+            lod.tris.len() <= 18,
+            "expected QEM to reach near target, got {} of 33",
+            lod.tris.len()
+        );
+        // Subset LOD: every output vertex must be an unmodified source vertex.
+        let src_lines: std::collections::HashSet<&str> = doc
+            .tris
+            .iter()
+            .flat_map(|t| t.verts.iter().map(|s| s.as_str()))
+            .collect();
+        for t in &lod.tris {
+            for v in &t.verts {
+                assert!(src_lines.contains(v.as_str()), "new LOD vertex: {v}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_model_lod_ratios_stay_under_vtx_index_budget() {
+        let ratios = lod_ratios_for_budget(384_329, 2);
+        let lod_tris = (384_329.0 * (ratios[0] + ratios[1]) as f64) as usize;
+        assert!(384_329 + lod_tris <= 650_000);
+        let small = lod_ratios_for_budget(5_000, 2);
+        assert_eq!(small, DEFAULT_LOD_RATIOS);
     }
 
     #[test]
