@@ -529,6 +529,9 @@ pub struct DecompileResult {
     /// Reference SMDs of the default bodygroup selection (model 0 of
     /// every bodypart), in bodypart order.
     pub default_smd_paths: Vec<PathBuf>,
+    /// LOD0 reference SMDs for every bodygroup model:
+    /// `bodygroup_smd_paths[bodypart][model]`.
+    pub bodygroup_smd_paths: Vec<Vec<PathBuf>>,
     pub triangle_count: usize,
     pub vertex_count: usize,
     pub physics_faces: usize,
@@ -2699,10 +2702,23 @@ pub fn decompile_model_with_settings(
     if default_smd_paths.is_empty() {
         default_smd_paths.push(smd_path.clone());
     }
+    let mut bodygroup_smd_paths: Vec<Vec<PathBuf>> = ref_files_by_bp
+        .iter()
+        .map(|refs| {
+            refs.iter()
+                .filter(|n| !n.is_empty())
+                .map(|n| out_dir.join(n))
+                .collect()
+        })
+        .collect();
+    if bodygroup_smd_paths.is_empty() {
+        bodygroup_smd_paths.push(vec![smd_path.clone()]);
+    }
     Ok(DecompileResult {
         qc_path,
         smd_path,
         default_smd_paths,
+        bodygroup_smd_paths,
         triangle_count: tri_count,
         vertex_count: vvd.vertices.len(),
         physics_faces: phy_faces,

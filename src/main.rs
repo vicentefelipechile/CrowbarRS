@@ -227,6 +227,10 @@ enum Command {
         /// Disable jigglebone simulation (tail/hair/cloth stay in rest pose)
         #[arg(long, visible_alias = "disable-jigglbones")]
         disable_jigglebones: bool,
+        /// Bodygroup selection: comma-separated model index per bodygroup
+        /// (default: 0 for all), e.g. "0,0,1,0,0,0"
+        #[arg(long)]
+        bodygroups: Option<String>,
         /// Also write a looping GIF of the whole animation (walk cycle)
         #[arg(long)]
         gif: Option<PathBuf>,
@@ -893,13 +897,33 @@ fn run() -> Result<()> {
             game,
             activity,
             disable_jigglebones,
+            bodygroups,
             gif,
             textures,
         }) => {
             if let Some(root) = &textures {
                 std::env::set_var("CROWBARRS_TEXTURES", root);
             }
-            let mut mesh = viewer::load_preview_mesh(&input)?;
+            let bg: Option<Vec<usize>> = match &bodygroups {
+                Some(s) => {
+                    let mut v = Vec::new();
+                    for part in s.split(',') {
+                        let part = part.trim();
+                        if part.is_empty() {
+                            continue;
+                        }
+                        v.push(part.parse::<usize>().map_err(|_| {
+                            anyhow::anyhow!(
+                                "invalid --bodygroups entry '{}' (expected comma-separated integers)",
+                                part
+                            )
+                        })?);
+                    }
+                    Some(v)
+                }
+                None => None,
+            };
+            let mut mesh = viewer::load_preview_mesh_with_bodygroups(&input, bg.as_deref())?;
             let mut gmod_anim: Option<crowbar_rs::playermodel::GmodAnim> = None;
             let mut plain_clip: Option<viewer::AnimClip> = None;
             let mut plain_jiggle_bones = 0usize;

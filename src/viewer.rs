@@ -809,6 +809,15 @@ impl Drop for PreviewTempDir {
 /// MDL files are decompiled into a temporary folder (reference mesh
 /// only) and textures are searched from the original model location.
 pub fn load_preview_mesh(input: &Path) -> Result<SmdMesh> {
+    load_preview_mesh_with_bodygroups(input, None)
+}
+
+/// Like `load_preview_mesh`, optionally selecting one model index per
+/// bodygroup (missing entries default to model 0).
+pub fn load_preview_mesh_with_bodygroups(
+    input: &Path,
+    bodygroups: Option<&[usize]>,
+) -> Result<SmdMesh> {
     let ext = input
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -840,9 +849,33 @@ pub fn load_preview_mesh(input: &Path) -> Result<SmdMesh> {
             ds.folder_for_each_model = false;
             ds.prefix_file_names_with_model_name = true;
             let res = crate::decompile::decompile_model_with_settings(input, &tmp, &ds)?;
-            // Default bodygroup selection: model 0 of every bodypart.
+            // Bodygroup selection: chosen model index per bodypart
+            // (default: model 0 of every bodypart).
+            let mut selected_paths: Vec<&std::path::PathBuf> = Vec::new();
+            if !res.bodygroup_smd_paths.is_empty() {
+                for (bi, models) in res.bodygroup_smd_paths.iter().enumerate() {
+                    if models.is_empty() {
+                        continue;
+                    }
+                    let idx = bodygroups
+                        .and_then(|b| b.get(bi))
+                        .copied()
+                        .unwrap_or(0);
+                    if idx >= models.len() {
+                        bail!(
+                            "bodygroup {} has {} model(s), cannot select index {}",
+                            bi,
+                            models.len(),
+                            idx
+                        );
+                    }
+                    selected_paths.push(&models[idx]);
+                }
+            } else {
+                selected_paths.extend(res.default_smd_paths.iter());
+            }
             let mut combined: Option<SmdMesh> = None;
-            for p in &res.default_smd_paths {
+            for p in selected_paths {
                 if let Ok(part) = parse_reference_smd(p, true) {
                     merge_mesh_part(&mut combined, part);
                 }
