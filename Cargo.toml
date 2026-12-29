@@ -1,6 +1,6 @@
 [package]
 name = "CrowbarRS"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "CrowbarRS: Rust port of Crowbar++ — Source/GoldSource model tools for Linux and Windows (GUI + CLI)"
 license = "MIT"
