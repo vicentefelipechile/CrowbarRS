@@ -231,6 +231,9 @@ enum Command {
         /// (default: 0 for all), e.g. "0,0,1,0,0,0"
         #[arg(long)]
         bodygroups: Option<String>,
+        /// Mesh LOD level to render (0 = highest detail, 1, 2, ...)
+        #[arg(long, default_value_t = 0)]
+        lod: usize,
         /// Also write a looping GIF of the whole animation (walk cycle)
         #[arg(long)]
         gif: Option<PathBuf>,
@@ -898,6 +901,7 @@ fn run() -> Result<()> {
             activity,
             disable_jigglebones,
             bodygroups,
+            lod,
             gif,
             textures,
         }) => {
@@ -923,7 +927,7 @@ fn run() -> Result<()> {
                 }
                 None => None,
             };
-            let mut mesh = viewer::load_preview_mesh_with_bodygroups(&input, bg.as_deref())?;
+            let mut mesh = viewer::load_preview_mesh_with_options(&input, bg.as_deref(), lod)?;
             let mut gmod_anim: Option<crowbar_rs::playermodel::GmodAnim> = None;
             let mut plain_clip: Option<viewer::AnimClip> = None;
             let mut plain_jiggle_bones = 0usize;
@@ -1038,6 +1042,9 @@ fn run() -> Result<()> {
                 } else {
                     println!("  jigglebones: {} simulated", plain_jiggle_bones);
                 }
+            }
+            if lod > 0 {
+                println!("  LOD: {}", lod);
             }
             println!(
                 "  {} triangles, {} bones, {} material(s), {} texture(s) loaded",

@@ -818,6 +818,15 @@ pub fn load_preview_mesh_with_bodygroups(
     input: &Path,
     bodygroups: Option<&[usize]>,
 ) -> Result<SmdMesh> {
+    load_preview_mesh_with_options(input, bodygroups, 0)
+}
+
+/// Like `load_preview_mesh`, selecting bodygroup model indices and LOD.
+pub fn load_preview_mesh_with_options(
+    input: &Path,
+    bodygroups: Option<&[usize]>,
+    lod: usize,
+) -> Result<SmdMesh> {
     let ext = input
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -838,7 +847,7 @@ pub fn load_preview_mesh_with_bodygroups(
             let mut ds = crate::settings::Settings::default();
             ds.out_qc = false;
             ds.out_reference_smd = true;
-            ds.out_lod_smd = false;
+            ds.out_lod_smd = lod > 0;
             ds.out_physics_smd = false;
             ds.out_vta = false;
             ds.out_bone_anim_smd = false;
@@ -849,10 +858,42 @@ pub fn load_preview_mesh_with_bodygroups(
             ds.folder_for_each_model = false;
             ds.prefix_file_names_with_model_name = true;
             let res = crate::decompile::decompile_model_with_settings(input, &tmp, &ds)?;
-            // Bodygroup selection: chosen model index per bodypart
-            // (default: model 0 of every bodypart).
-            let mut selected_paths: Vec<&std::path::PathBuf> = Vec::new();
-            if !res.bodygroup_smd_paths.is_empty() {
+            // Bodygroup and LOD selection: chosen model index per
+            // bodypart (default model 0) and LOD level (default 0).
+            let mut selected_paths: Vec<std::path::PathBuf> = Vec::new();
+            if !res.lod_smd_paths.is_empty() {
+                for (bi, models) in res.lod_smd_paths.iter().enumerate() {
+                    if models.is_empty() {
+                        continue;
+                    }
+                    let idx = bodygroups
+                        .and_then(|b| b.get(bi))
+                        .copied()
+                        .unwrap_or(0);
+                    if idx >= models.len() {
+                        bail!(
+                            "bodygroup {} has {} model(s), cannot select index {}",
+                            bi,
+                            models.len(),
+                            idx
+                        );
+                    }
+                    let lods = &models[idx];
+                    let Some(p) = lods.get(lod).or_else(|| if lod == 0 { lods.first() } else { None }) else {
+                        bail!(
+                            "bodygroup {} model {} has {} LOD(s), cannot select LOD {}",
+                            bi,
+                            idx,
+                            lods.len(),
+                            lod
+                        );
+                    };
+                    selected_paths.push(p.clone());
+                }
+            } else if !res.bodygroup_smd_paths.is_empty() {
+                if lod > 0 {
+                    bail!("model has no LOD {} (only LOD0 available)", lod);
+                }
                 for (bi, models) in res.bodygroup_smd_paths.iter().enumerate() {
                     if models.is_empty() {
                         continue;
@@ -869,13 +910,16 @@ pub fn load_preview_mesh_with_bodygroups(
                             idx
                         );
                     }
-                    selected_paths.push(&models[idx]);
+                    selected_paths.push(models[idx].clone());
                 }
             } else {
-                selected_paths.extend(res.default_smd_paths.iter());
+                if lod > 0 {
+                    bail!("model has no LOD {} (only LOD0 available)", lod);
+                }
+                selected_paths.extend(res.default_smd_paths.iter().cloned());
             }
             let mut combined: Option<SmdMesh> = None;
-            for p in selected_paths {
+            for p in &selected_paths {
                 if let Ok(part) = parse_reference_smd(p, true) {
                     merge_mesh_part(&mut combined, part);
                 }

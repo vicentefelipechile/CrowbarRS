@@ -532,6 +532,9 @@ pub struct DecompileResult {
     /// LOD0 reference SMDs for every bodygroup model:
     /// `bodygroup_smd_paths[bodypart][model]`.
     pub bodygroup_smd_paths: Vec<Vec<PathBuf>>,
+    /// Reference SMDs for every bodygroup model and LOD:
+    /// `lod_smd_paths[bodypart][model][lod]`.
+    pub lod_smd_paths: Vec<Vec<Vec<PathBuf>>>,
     pub triangle_count: usize,
     pub vertex_count: usize,
     pub physics_faces: usize,
@@ -953,6 +956,7 @@ pub fn decompile_model_with_settings(
     let mut smd_names = crate::filenames::SmdNameRegistry::new();
     let mut tri_count = 0usize;
     let mut ref_files_by_bp: Vec<Vec<String>> = Vec::new();
+    let mut lod_files_by_bp: Vec<Vec<Vec<String>>> = Vec::new();
     let mut lod_groups: Vec<(f32, Vec<(String, String)>)> = Vec::new();
     let mut shadow_pairs: Vec<(String, String)> = Vec::new();
     let mut smd_path = out_dir.join(format!("{}reference.smd", file_prefix));
@@ -969,6 +973,7 @@ pub fn decompile_model_with_settings(
                 .unwrap_or(0),
         );
         let mut refs = Vec::new();
+        let mut model_lods: Vec<Vec<String>> = Vec::new();
         for mi in 0..slots.max(1) {
             let vtx_model = all_models.get(bi).and_then(|m| m.get(mi));
             let lod_count = vtx_model.map(|m| m.lods.len()).unwrap_or(1).max(1);
@@ -977,6 +982,7 @@ pub fn decompile_model_with_settings(
                 .map(|m| m.name.clone())
                 .unwrap_or_default();
             let mut ref_name = String::new();
+            let mut lod_names: Vec<String> = Vec::new();
             let flat: Vec<i32> = mdl_bp
                 .and_then(|b| b.models.get(mi))
                 .map(|m| m.mesh_materials.clone())
@@ -1040,6 +1046,7 @@ pub fn decompile_model_with_settings(
                     -1,
                     settings.prefix_file_names_with_model_name,
                 );
+                lod_names.push(fname.clone());
                 if lod_idx == 0 {
                     ref_name = fname.clone();
                     tri_count += meshes.iter().map(|m| m.tris.len()).sum::<usize>();
@@ -1101,11 +1108,13 @@ pub fn decompile_model_with_settings(
                 }
             }
             refs.push(ref_name);
+            model_lods.push(lod_names);
             if let Some(m) = mdl_bp.and_then(|b| b.models.get(mi)) {
                 global_model_vertex_start += m.vertex_count;
             }
         }
         ref_files_by_bp.push(refs);
+        lod_files_by_bp.push(model_lods);
     }
     if mdl.body_parts.is_empty() && all_models.is_empty() {
         let meshes = vtx::parse_lod0_meshes(&vtx_data)?;
@@ -2714,11 +2723,24 @@ pub fn decompile_model_with_settings(
     if bodygroup_smd_paths.is_empty() {
         bodygroup_smd_paths.push(vec![smd_path.clone()]);
     }
+    let mut lod_smd_paths: Vec<Vec<Vec<PathBuf>>> = lod_files_by_bp
+        .iter()
+        .map(|models| {
+            models
+                .iter()
+                .map(|lods| lods.iter().map(|n| out_dir.join(n)).collect())
+                .collect()
+        })
+        .collect();
+    if lod_smd_paths.is_empty() {
+        lod_smd_paths.push(vec![vec![smd_path.clone()]]);
+    }
     Ok(DecompileResult {
         qc_path,
         smd_path,
         default_smd_paths,
         bodygroup_smd_paths,
+        lod_smd_paths,
         triangle_count: tri_count,
         vertex_count: vvd.vertices.len(),
         physics_faces: phy_faces,
