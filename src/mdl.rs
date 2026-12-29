@@ -756,7 +756,11 @@ impl Mdl {
                 if moff != 0 && mcount > 0 && mcount < 256 {
                     let mbase = (base as i32 + moff) as usize;
                     for j in 0..mcount as usize {
-                        let mb = mbase + j * 232;
+                        // mstudiomodel_t is 148 bytes in Source v44-v59:
+                        // name[64], type, boundingRadius, meshCount,
+                        // meshOffset, vertexCount, vertexOffset, ...,
+                        // vertexDataP, tangentDataP, unused[8].
+                        let mb = mbase + j * 148;
                         if mb + 80 > data.len() {
                             break;
                         }
@@ -765,6 +769,7 @@ impl Mdl {
                         let mesh_off = r.i32_at(mb + 76);
                         let mut mats = Vec::new();
                         let mut vstarts = Vec::new();
+                        let mut mesh_eyeball_tex: Vec<(i32, i32, i32)> = Vec::new();
                         let mut sub_flexes: Vec<MeshFlex> = Vec::new();
                         if mesh_off != 0 && mesh_count > 0 && mesh_count < 4096 {
                             // v44+ mesh record is 116 bytes in the ++
@@ -772,8 +777,17 @@ impl Mdl {
                             for k in 0..mesh_count as usize {
                                 let mesh_base = mb + (mesh_off as usize) + k * 116;
                                 if mesh_base + 24 <= data.len() {
-                                    mats.push(r.i32_at(mesh_base));
+                                    let mat_idx = r.i32_at(mesh_base);
+                                    mats.push(mat_idx);
                                     vstarts.push(r.i32_at(mesh_base + 12));
+                                    // Eyeball meshes have materialType == 1 and
+                                    // materialParam == eyeball index; their
+                                    // materialIndex is the real eyeball texture.
+                                    mesh_eyeball_tex.push((
+                                        r.i32_at(mesh_base + 24),
+                                        r.i32_at(mesh_base + 28),
+                                        mat_idx,
+                                    ));
                                 }
                                 // Flexes of this mesh: 60-byte records at
                                 // mesh+flexOffset, vertanims at flex+vertOffset.
@@ -872,6 +886,13 @@ impl Mdl {
                                     upper_lid_flex: r.i32_at(eb + 116),
                                     lower_lid_flex: r.i32_at(eb + 120),
                                 });
+                            }
+                        }
+                        for (mtype, mparam, tex_idx) in mesh_eyeball_tex {
+                            if mtype == 1 && mparam >= 0 {
+                                if let Some(eye) = eyeballs.get_mut(mparam as usize) {
+                                    eye.texture = tex_idx;
+                                }
                             }
                         }
                         models.push(SubModel {

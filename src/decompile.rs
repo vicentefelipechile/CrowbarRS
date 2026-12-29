@@ -18,6 +18,53 @@ fn fmt_round3(v: f32) -> String {
     fmt_f(((v as f64) * 1000.0).round() / 1000.0)
 }
 
+/// Source QC flex names are identifiers in expressions. Models exported from
+/// Blender/DMX often contain spaces or punctuation (":3", "Tongue out 1"),
+/// which studiomdl++ rejects in localvar/%rule lines. Keep valid identifiers
+/// untouched and sanitize only invalid ones, ensuring uniqueness per table.
+fn sanitize_flex_ident(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_us = false;
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+            last_us = false;
+        } else if !last_us {
+            out.push('_');
+            last_us = true;
+        }
+    }
+    while out.starts_with('_') {
+        out.remove(0);
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push_str("flex");
+    }
+    if out.as_bytes()[0].is_ascii_digit() {
+        out.insert_str(0, "f_");
+    }
+    out
+}
+
+fn unique_flex_names(names: &[String]) -> Vec<String> {
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(names.len());
+    for n in names {
+        let base = sanitize_flex_ident(n);
+        let mut cand = base.clone();
+        let mut i = 2usize;
+        while !used.insert(cand.to_lowercase()) {
+            cand = format!("{}_{}", base, i);
+            i += 1;
+        }
+        out.push(cand);
+    }
+    out
+}
+
 /// Corrective animation SMDs in the ++ keep only root-bone lines
 /// (onlyWriteCorrectiveAnimationRootBones). studiomdl++ segfaults on
 /// that form, so non-root bones are written as identity instead —
@@ -43,14 +90,27 @@ fn filter_root_bones(smd: &str, mdl: &Mdl) -> String {
             continue;
         }
         if in_skeleton && !t.starts_with("time") {
-            let first = t.split_whitespace().next().unwrap_or("");
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            let first = parts.first().copied().unwrap_or("");
             match first.parse::<usize>() {
-                Ok(idx) if roots.contains(&idx) => {}
-                Ok(idx) => {
+                Ok(idx) if roots.contains(&idx) => {
+                    // Crowbar++ corrective root-bone SMDs keep the root
+                    // rotation but force the root position to zero (the
+                    // subtract step would otherwise cancel the root motion
+                    // of delta sequences like player "proportions").
+                    let rot = if parts.len() >= 7 {
+                        format!("{} {} {}", parts[4], parts[5], parts[6])
+                    } else {
+                        "0.000000 0.000000 0.000000".to_string()
+                    };
                     out.push_str(&format!(
-                        "{}  0.000000 0.000000 0.000000  0.000000 0.000000 0.000000\n",
-                        idx
+                        "{}  0.000000 0.000000 0.000000  {}\n",
+                        idx, rot
                     ));
+                    continue;
+                }
+                Ok(_) => {
+                    // Only root bones belong in the corrective SMD.
                     continue;
                 }
                 _ => {}
@@ -1064,12 +1124,46 @@ pub fn decompile_model_with_settings(
         first_targets: [f32; 4],
         entries: Vec<(i32, crate::mdl::MeshFlex)>,
     }
+    // Body parts written with `$model` support flexfile/eyeball/mouth
+    // blocks; multi-model bodygroups cannot carry per-option flexfiles with
+    // the SMD/QC format, so only mark flexes from emitted $model parts as
+    // directly defined by a flexfile (others become localvars in rules).
+    let bp_use_model: Vec<bool> = (0..mdl.body_parts.len())
+        .map(|bi| {
+            let bp = &mdl.body_parts[bi];
+            let refs_len = ref_files_by_bp
+                .get(bi)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let bp_has_eyeballs = bp
+                .models
+                .first()
+                .map(|m| !m.eyeballs.is_empty())
+                .unwrap_or(false);
+            let bp_has_flexes = bp.models.iter().any(|m| !m.flexes.is_empty());
+            refs_len <= 1
+                && (bp_has_eyeballs
+                    || bp_has_flexes
+                    || (bi == 0
+                        && (!mdl.flex_controllers.is_empty()
+                            || !mdl.flex_rules.is_empty()
+                            || !mdl.mouths.is_empty())))
+        })
+        .collect();
     let mut vta_by_bp: Vec<Option<(String, Vec<FlexFrameData>)>> = Vec::new();
     let mut used_by_flex: Vec<bool> = vec![false; mdl.flex_descs.len()];
     {
         let fixed0 = vvd.fixed_by_lod(0);
         let mut global_model_start: i32 = 0;
         for (bi, bp) in mdl.body_parts.iter().enumerate() {
+            let bp_vertex_start = global_model_start;
+            if !bp_use_model.get(bi).copied().unwrap_or(false) {
+                for model in &bp.models {
+                    global_model_start += model.vertex_count;
+                }
+                vta_by_bp.push(None);
+                continue;
+            }
             let mut frames: Vec<FlexFrameData> = Vec::new();
             let mut frame_index: std::collections::HashMap<(i32, [u32; 4]), usize> =
                 std::collections::HashMap::new();
@@ -1130,6 +1224,7 @@ pub fn decompile_model_with_settings(
                 vta_by_bp.push(None);
                 continue;
             }
+            frames.sort_by_key(|fr| fr.desc_idx);
             let fname = crate::filenames::get_vta_file_name(&stem, bi);
             let mut s = String::from("version 1\nnodes\n");
             if mdl.bones.is_empty() {
@@ -1150,7 +1245,15 @@ pub fn decompile_model_with_settings(
                 s.push_str(&format!("time {} # {}\n", fi + 1, fr.description));
             }
             s.push_str("end\nvertexanimation\ntime 0 # basis shape key\n");
-            for (vi, v) in fixed0.iter().enumerate() {
+            // VTA basis vertices belong only to this body part's vertex
+            // range (like Crowbar++ SourceVtaFile49), using global VVD
+            // indices. Writing all model vertices into every bodypart VTA
+            // misaligns flex data and inflates flexed vertex counts.
+            let bp_vertex_end = global_model_start.max(bp_vertex_start);
+            let start = bp_vertex_start.max(0) as usize;
+            let end = (bp_vertex_end as usize).min(fixed0.len());
+            for vi in start..end {
+                let v = &fixed0[vi];
                 s.push_str(&format!(
                     "{} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}\n",
                     vi, v.pos[0], v.pos[1], v.pos[2], v.normal[0], v.normal[1],
@@ -1186,28 +1289,10 @@ pub fn decompile_model_with_settings(
             }
             vta_by_bp.push(Some((fname, frames)));
         }
-        // eyelid flexdescs also count as used-by-flex (WriteFlexLines)
-        if let Some(bp0) = mdl.body_parts.first() {
-            if let Some(m0) = bp0.models.first() {
-                for e in &m0.eyeballs {
-                    for d in [
-                        e.upper_lid_flex,
-                        e.lower_lid_flex,
-                        e.upper_flex_desc[0],
-                        e.upper_flex_desc[1],
-                        e.upper_flex_desc[2],
-                    ] {
-                        if d >= 0 {
-                            if let Ok(p) = usize::try_from(d) {
-                                if p < used_by_flex.len() {
-                                    used_by_flex[p] = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Eyelid target floats (upper_right_raiser, lower_left_neutral, ...)
+        // are referenced only by flex rules; when they have no VTA frame they
+        // must be declared as localvar from the rule list. Do not mark them
+        // used-by-flex here or studiomdl++ reports "Rule for unknown flex".
     }
 
     // Corrective animations (SetUpCorrectiveSubtractAnimationBlocks):
@@ -1327,6 +1412,20 @@ pub fn decompile_model_with_settings(
 
     let rel = model_relative_name(mdl_path);
     let rel_qc = rel.replace('/', "\\");
+    let qc_flex_descs = unique_flex_names(&mdl.flex_descs);
+    let raw_ctrl_names: Vec<String> = mdl.flex_controllers.iter().map(|c| c.name.clone()).collect();
+    let unique_ctrl_names = unique_flex_names(&raw_ctrl_names);
+    let qc_flex_ctrls: Vec<crate::mdl::FlexController> = mdl
+        .flex_controllers
+        .iter()
+        .zip(unique_ctrl_names.into_iter())
+        .map(|(c, name)| {
+            let mut copy = c.clone();
+            copy.name = name;
+            copy.type_name = sanitize_flex_ident(&c.type_name);
+            copy
+        })
+        .collect();
     let mut qc = String::new();
     qc.push_str("// Created by CrowbarRS\n\n");
     qc.push_str(&format!("$modelname \"{}\"\n\n", rel_qc));
@@ -1344,21 +1443,7 @@ pub fn decompile_model_with_settings(
                 .get(bi)
                 .cloned()
                 .unwrap_or_default();
-            let bp_has_eyeballs = bp
-                .models
-                .first()
-                .map(|m| !m.eyeballs.is_empty())
-                .unwrap_or(false);
-            // $model form (eyeball/flexcontroller options live there in
-            // the ++ QC writer); only for single-ref bodygroups.
-            let bp_has_flexes = bp.models.iter().any(|m| !m.flexes.is_empty());
-            let use_model = refs_here.len() <= 1
-                && (bp_has_eyeballs
-                    || bp_has_flexes
-                    || (bi == 0
-                        && (!mdl.flex_controllers.is_empty()
-                            || !mdl.flex_rules.is_empty()
-                            || !mdl.mouths.is_empty())));
+            let use_model = bp_use_model.get(bi).copied().unwrap_or(false);
             if use_model {
                 let first_ref = refs_here
                     .first()
@@ -1465,20 +1550,27 @@ pub fn decompile_model_with_settings(
                             }
                         };
                         for (ei, e) in first_model.eyeballs.iter().enumerate() {
-                            if e.upper_lid_flex == e.upper_flex_desc[0] {
+                            if e.upper_lid_flex == e.upper_flex_desc[0]
+                                || e.upper_lid_flex < 0
+                                || e.lower_lid_flex < 0
+                            {
                                 continue;
                             }
                             let ename = eyeball_names
                                 .get(ei)
                                 .cloned()
                                 .unwrap_or_else(|| format!("eye_{}", ei));
-                            let uname = mdl
+                            let uname_orig = mdl
                                 .flex_descs
                                 .get(e.upper_lid_flex as usize)
                                 .cloned()
                                 .unwrap_or_default();
-                            let lo = find_frame(&uname, 0, -11.0);
-                            let hi = find_frame(&uname, 3, 11.0);
+                            let uname = qc_flex_descs
+                                .get(e.upper_lid_flex as usize)
+                                .cloned()
+                                .unwrap_or_else(|| sanitize_flex_ident(&uname_orig));
+                            let lo = find_frame(&uname_orig, 0, -11.0);
+                            let hi = find_frame(&uname_orig, 3, 11.0);
                             qc.push_str(&format!(
                                 "\teyelid {} \"{}\" lowerer {} {} neutral 0 {} raiser {} {} split {} eyeball \"{}\"\n",
                                 uname,
@@ -1491,13 +1583,17 @@ pub fn decompile_model_with_settings(
                                 split(&uname),
                                 ename
                             ));
-                            let lname = mdl
+                            let lname_orig = mdl
                                 .flex_descs
                                 .get(e.lower_lid_flex as usize)
                                 .cloned()
                                 .unwrap_or_default();
-                            let lo = find_frame(&lname, 0, -11.0);
-                            let hi = find_frame(&lname, 3, 11.0);
+                            let lname = qc_flex_descs
+                                .get(e.lower_lid_flex as usize)
+                                .cloned()
+                                .unwrap_or_else(|| sanitize_flex_ident(&lname_orig));
+                            let lo = find_frame(&lname_orig, 0, -11.0);
+                            let hi = find_frame(&lname_orig, 3, 11.0);
                             qc.push_str(&format!(
                                 "\teyelid {} \"{}\" lowerer {} {} neutral 0 {} raiser {} {} split {} eyeball \"{}\"\n",
                                 lname,
@@ -1517,11 +1613,17 @@ pub fn decompile_model_with_settings(
                 if bi == 0 {
                     let f3 = |v: f32| fmt_f(((v as f64) * 1000.0).round() / 1000.0);
                     for (mi, m) in mdl.mouths.iter().enumerate() {
-                        let fname = mdl
-                            .flex_descs
+                        let fname = qc_flex_descs
                             .get(m.flex_desc as usize)
                             .cloned()
-                            .unwrap_or_default();
+                            .unwrap_or_else(|| {
+                                sanitize_flex_ident(
+                                    mdl.flex_descs
+                                        .get(m.flex_desc as usize)
+                                        .map(|s| s.as_str())
+                                        .unwrap_or(""),
+                                )
+                            });
                         let bname = mdl
                             .bones
                             .get(m.bone as usize)
@@ -1548,6 +1650,11 @@ pub fn decompile_model_with_settings(
                         .map(|m| {
                             m.eyeballs
                                 .iter()
+                                .filter(|e| {
+                                    e.upper_lid_flex != e.upper_flex_desc[0]
+                                        && e.upper_lid_flex >= 0
+                                        && e.lower_lid_flex >= 0
+                                })
                                 .flat_map(|e| [e.upper_lid_flex, e.lower_lid_flex])
                                 .collect()
                         })
@@ -1559,16 +1666,23 @@ pub fn decompile_model_with_settings(
                             ""
                         };
                         if let Some(_partner) = &fr.partner_name {
+                            let pair_base = sanitize_flex_ident(
+                                &fr.name[..fr.name.len().saturating_sub(1)],
+                            );
                             qc.push_str(&format!(
                                 "\t\t{}flexpair \"{}\" 1 frame {}\n",
                                 prefix,
-                                &fr.name[..fr.name.len().saturating_sub(1)],
+                                pair_base,
                                 fi + 1
                             ));
                         } else {
+                            let fname = qc_flex_descs
+                                .get(fr.desc_idx as usize)
+                                .cloned()
+                                .unwrap_or_else(|| sanitize_flex_ident(&fr.name));
                             qc.push_str(&format!(
                                 "\t\t{}flex \"{}\" frame {}\n",
-                                prefix, fr.name, fi + 1
+                                prefix, fname, fi + 1
                             ));
                         }
                     }
@@ -1577,26 +1691,18 @@ pub fn decompile_model_with_settings(
                 if !flex_global_done {
                     flex_global_done = true;
                 // Flex controllers (WriteFlexControllerLines)
-                let has_eyeballs = bp
-                    .models
-                    .first()
-                    .map(|m| !m.eyeballs.is_empty())
-                    .unwrap_or(false);
                 let mut seen_ctrl: Vec<String> = Vec::new();
-                for c in &mdl.flex_controllers {
+                for c in &qc_flex_ctrls {
                     let dup = seen_ctrl.contains(&c.name);
                     if dup {
                         qc.push_str("\t// Although in the original model, the line below is a duplicate of a line above and is commented-out to avoid problems in Source Filmmaker (and possibly other tools).\n");
                     } else {
                         seen_ctrl.push(c.name.clone());
                     }
-                    let eyes_skip = c.type_name.eq_ignore_ascii_case("eyes")
-                        && c.name != "eyes_updown"
-                        && c.name != "eyes_rightleft"
-                        && !has_eyeballs;
-                    if eyes_skip {
-                        continue;
-                    }
+                    // Emit every flexcontroller, including "eyes" type
+                    // controllers without eyelid/eyeball options: flex rules
+                    // can still reference them (e.g. eyeshine) and studiomdl
+                    // rejects the QC with "unknown controller" otherwise.
                     let prefix = if dup { "//" } else { "" };
                     qc.push_str(&format!(
                         "\t{}flexcontroller {} range {} {} \"{}\"\n",
@@ -1630,13 +1736,16 @@ pub fn decompile_model_with_settings(
                     used.sort();
                     for u in used {
                         if !used_by_flex.get(u).copied().unwrap_or(false) {
-                            qc.push_str(&format!("\tlocalvar {}\n", mdl.flex_descs[u]));
+                            qc.push_str(&format!(
+                                "\tlocalvar {}\n",
+                                qc_flex_descs.get(u).cloned().unwrap_or_default()
+                            ));
                         }
                     }
                     for rule in &mdl.flex_rules {
                         let line = crate::flexrule::get_flex_rule(
-                            &mdl.flex_descs,
-                            &mdl.flex_controllers,
+                            &qc_flex_descs,
+                            &qc_flex_ctrls,
                             rule,
                         );
                         qc.push_str(&line);
@@ -1794,17 +1903,12 @@ pub fn decompile_model_with_settings(
             }
         }
         if !resolved.is_empty() {
-            let mut emit = true;
-            let mut rows = resolved;
-            if settings.qc_only_changed_materials {
-                if rows.len() <= 1 {
-                    emit = false;
-                } else {
-                    // Keep only material columns that differ between
-                    // skin families (GetSkinFamiliesOfChangedMaterials).
-                    rows = changed_skin_families(&rows);
-                }
-            }
+            // Always emit the full $texturegroup. Dropping unchanged columns
+            // or single-family tables loses material slots/textures on
+            // recompile (eyeballs, alternate skins, bodygroup materials) and
+            // breaks skin family indices.
+            let emit = true;
+            let rows = resolved;
             if emit {
                 qc.push_str("\n$texturegroup \"skinfamilies\"\n{\n");
                 if settings.skin_family_single_line {
@@ -2022,7 +2126,7 @@ pub fn decompile_model_with_settings(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| rel.clone());
         qc.push_str(&format!(
-            "\n$animation \"{}\" \"{}\"\n",
+            "\n$animation \"{}\" \"{}\" {{\n}}\n",
             corr_name,
             rel.replace('\\', "/")
         ));
@@ -2055,14 +2159,49 @@ pub fn decompile_model_with_settings(
                 // sequence keyvalues in the compiled MDL (unlike the
                 // `$sequence { "file" }` block form, which fails with
                 // "no animations found").
-                let use_sequence = settings.seqkv_as_sequence || has_kv;
-                let keyword = if use_sequence { "$sequence" } else { "$animation" };
+                let has_delta = seq.flags & 4 != 0;
+                // studiomdl++ line-form $sequence accepts all sequence
+                // options (fps, hidden, autoplay, delta, subtract, ikrule).
+                // $animation does not accept several of them.
                 let mut aline = format!(
-                    "\n{} \"{}\" \"{}\"",
-                    keyword,
+                    "\n$sequence \"{}\" \"{}\"",
                     seq.name.replace('"', "'"),
                     file.replace('\\', "/")
                 );
+                if let Some(desc) = mdl.animations.get(ai) {
+                    if desc.fps > 0.0 {
+                        aline.push_str(&format!(" fps {}", fmt_f(desc.fps as f64)));
+                    }
+                }
+                if seq.flags & 1 != 0 {
+                    aline.push_str(" loop");
+                }
+                if seq.flags & 2 != 0 {
+                    aline.push_str(" snap");
+                }
+                if seq.flags & 8 != 0 {
+                    aline.push_str(" autoplay");
+                }
+                if seq.flags & 0x400 != 0 {
+                    aline.push_str(" hidden");
+                }
+                if seq.flags & 0x4000 != 0 {
+                    aline.push_str(" worldspace");
+                }
+                if seq.flags & 0x20000 != 0 {
+                    aline.push_str(" worldrelative");
+                }
+                // WriteSequenceDeltaInfo: a delta sequence needs the
+                // delta/predelta keyword as well as the subtract option.
+                // Without it studiomdl compiles the zeroed delta skeleton as
+                // an absolute pose and the model collapses when animated.
+                if has_delta {
+                    if seq.flags & 0x10 != 0 {
+                        aline.push_str(" delta");
+                    } else {
+                        aline.push_str(" predelta");
+                    }
+                }
                 let subtract_name = desc_corrective
                     .get(ai)
                     .cloned()
@@ -2250,7 +2389,7 @@ pub fn decompile_model_with_settings(
                     fmt_f(hb.max[1] as f64),
                     fmt_f(hb.max[2] as f64)
                 );
-                if mdl.version >= 49 && hb.unknown != 0.0 {
+                if mdl.version >= 49 && hb.unknown > 0.0 {
                     line.push_str(&format!(
                         " {} {} {} {}",
                         fmt_f(hb.pitch_yaw_roll[2] as f64),

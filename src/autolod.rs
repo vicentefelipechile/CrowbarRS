@@ -8,7 +8,7 @@
 //! restored unchanged afterwards.
 
 use anyhow::{bail, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Default LOD switch distances in Hammer units (1 unit ~= 1 inch).
@@ -158,15 +158,6 @@ fn write_smd(doc: &SmdDoc) -> String {
     out
 }
 
-fn grid_cell(v: f32, lo: f32, hi: f32, n: u32) -> i32 {
-    let ext = hi - lo;
-    if ext <= 1e-9 || n <= 1 {
-        return 0;
-    }
-    let f = (v - lo) / ext * n as f32;
-    (f.floor() as i32).clamp(0, (n - 1) as i32)
-}
-
 fn replace_vertex_position(line: &str, pos: [f32; 3]) -> String {
     let toks: Vec<&str> = line.split_whitespace().collect();
     let mut out = String::new();
@@ -184,131 +175,620 @@ fn replace_vertex_position(line: &str, pos: [f32; 3]) -> String {
     out
 }
 
-fn simplify_with_grid(doc: &SmdDoc, n: u32, mn: [f32; 3], mx: [f32; 3]) -> SmdDoc {
-    // Geometric vertex clustering that keeps the mesh connected:
-    // every original vertex maps to one spatial cluster per material,
-    // shared by all triangles. Positions are the cluster average, while
-    // each triangle corner keeps its original UV, normal and weights so
-    // UV seams remain aligned without artificial extra seams/cracks.
-    let mut material_ids: HashMap<&str, u32> = HashMap::new();
-    let mut acc: HashMap<(u32, i32, i32, i32), ([f32; 3], usize)> = HashMap::new();
+// ---------------------------------------------------------------------------
+// Quadric error metric (QEM) edge-collapse decimation.
+//
+// The old grid clustering moved every vertex to a cell average and ignored
+// topology: thin features (hair, faces, clothes) collapsed into spikes and
+// vertices with different bone weights/UVs got mixed. QEM only collapses
+// real mesh edges, keeps boundaries, rejects flips, and preserves per-corner
+// attributes (UV/normal/bone weights) so each LOD stays a valid Source mesh.
+// ---------------------------------------------------------------------------
+
+const Q_LEN: usize = 10;
+
+fn quadric_add(a: &mut [f64; Q_LEN], b: &[f64; Q_LEN]) {
+    for i in 0..Q_LEN {
+        a[i] += b[i];
+    }
+}
+
+fn quadric_plane(n: [f64; 3], d: f64, weight: f64) -> [f64; Q_LEN] {
+    let [a, b, c] = n;
+    let w = weight;
+    [
+        w * a * a,
+        w * a * b,
+        w * a * c,
+        w * a * d,
+        w * b * b,
+        w * b * c,
+        w * b * d,
+        w * c * c,
+        w * c * d,
+        w * d * d,
+    ]
+}
+
+fn quadric_error(q: &[f64; Q_LEN], p: [f64; 3]) -> f64 {
+    let (x, y, z) = (p[0], p[1], p[2]);
+    q[0] * x * x
+        + 2.0 * q[1] * x * y
+        + 2.0 * q[2] * x * z
+        + 2.0 * q[3] * x
+        + q[4] * y * y
+        + 2.0 * q[5] * y * z
+        + 2.0 * q[6] * y
+        + q[7] * z * z
+        + 2.0 * q[8] * z
+        + q[9]
+}
+
+fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let x = (b[0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (b[1] * a[2][2] - a[1][2] * b[2])
+        + a[0][2] * (b[1] * a[2][1] - a[1][1] * b[2]))
+        * inv;
+    let y = (a[0][0] * (b[1] * a[2][2] - a[1][2] * b[2])
+        - b[0] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * b[2] - b[1] * a[2][0]))
+        * inv;
+    let z = (a[0][0] * (a[1][1] * b[2] - b[1] * a[2][1])
+        - a[0][1] * (a[1][0] * b[2] - b[1] * a[2][0])
+        + b[0] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]))
+        * inv;
+    Some([x, y, z])
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+fn normalize3(a: [f64; 3]) -> Option<[f64; 3]> {
+    let n = norm3(a);
+    if n <= 1e-12 {
+        None
+    } else {
+        Some([a[0] / n, a[1] / n, a[2] / n])
+    }
+}
+
+struct QVert {
+    pos: [f64; 3],
+    q: [f64; Q_LEN],
+    faces: Vec<usize>,
+    alive: bool,
+    version: u32,
+}
+
+struct QFace {
+    material: String,
+    lines: [String; 3],
+}
+
+struct QFaceState {
+    face: QFace,
+    v: [usize; 3],
+    normal: [f64; 3],
+    alive: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    cost: f64,
+    a: usize,
+    b: usize,
+    va: u32,
+    vb: u32,
+    pos: [f64; 3],
+    keep: usize,
+    remove: usize,
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cost == other.cost && self.a == other.a && self.b == other.b
+    }
+}
+impl Eq for Candidate {}
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Candidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // reversed for BinaryHeap min-heap behavior
+        other
+            .cost
+            .partial_cmp(&self.cost)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }
+}
+
+fn face_normal(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> Option<([f64; 3], f64)> {
+    let e1 = sub3(p1, p0);
+    let e2 = sub3(p2, p0);
+    let c = cross3(e1, e2);
+    let area2 = norm3(c);
+    if area2 <= 1e-12 {
+        return None;
+    }
+    let n = [c[0] / area2, c[1] / area2, c[2] / area2];
+    Some((n, area2 * 0.5))
+}
+
+fn simplify_with_qem(doc: &SmdDoc, ratio: f32) -> SmdDoc {
+    let orig_faces = doc.tris.len();
+    if orig_faces < 8 || ratio >= 0.999 {
+        return doc.clone();
+    }
+    let target = ((orig_faces as f32) * ratio)
+        .round()
+        .max(1.0)
+        .min(orig_faces as f32) as usize;
+    if target >= orig_faces {
+        return doc.clone();
+    }
+
+    let mut verts: Vec<QVert> = Vec::new();
+    let mut weld: HashMap<[i64; 3], usize> = HashMap::new();
+    let mut faces: Vec<QFaceState> = Vec::with_capacity(orig_faces);
+
+    let key_of = |p: [f32; 3]| -> [i64; 3] {
+        [
+            (p[0] as f64 * 10000.0).round() as i64,
+            (p[1] as f64 * 10000.0).round() as i64,
+            (p[2] as f64 * 10000.0).round() as i64,
+        ]
+    };
+
     for tri in &doc.tris {
-        let next_id = material_ids.len() as u32;
-        let mat_id = *material_ids.entry(tri.material.as_str()).or_insert(next_id);
+        let mut ids = [0usize; 3];
+        let mut ok = true;
         for k in 0..3 {
-            let p = tri.pos[k];
-            let key = (
-                mat_id,
-                grid_cell(p[0], mn[0], mx[0], n),
-                grid_cell(p[1], mn[1], mx[1], n),
-                grid_cell(p[2], mn[2], mx[2], n),
-            );
-            let e = acc.entry(key).or_insert(([0.0; 3], 0));
-            e.0[0] += p[0];
-            e.0[1] += p[1];
-            e.0[2] += p[2];
-            e.1 += 1;
+            let key = key_of(tri.pos[k]);
+            let id = match weld.get(&key) {
+                Some(&id) => id,
+                None => {
+                    let id = verts.len();
+                    weld.insert(key, id);
+                    verts.push(QVert {
+                        pos: [
+                            tri.pos[k][0] as f64,
+                            tri.pos[k][1] as f64,
+                            tri.pos[k][2] as f64,
+                        ],
+                        q: [0.0; Q_LEN],
+                        faces: Vec::new(),
+                        alive: true,
+                        version: 0,
+                    });
+                    id
+                }
+            };
+            ids[k] = id;
+        }
+        // Skip degenerate triangles created by repeated welded positions.
+        if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
+            ok = false;
+        }
+        let p = [
+            verts[ids[0]].pos,
+            verts[ids[1]].pos,
+            verts[ids[2]].pos,
+        ];
+        let normal = match face_normal(p[0], p[1], p[2]) {
+            Some((n, _)) => n,
+            None => {
+                ok = false;
+                [0.0, 0.0, 1.0]
+            }
+        };
+        if !ok {
+            continue;
+        }
+        let fid = faces.len();
+        faces.push(QFaceState {
+            face: QFace {
+                material: tri.material.clone(),
+                lines: tri.verts.clone(),
+            },
+            v: ids,
+            normal,
+            alive: true,
+        });
+        for &id in &ids {
+            verts[id].faces.push(fid);
         }
     }
-    let geo_pos: HashMap<(u32, i32, i32, i32), [f32; 3]> = acc
-        .into_iter()
-        .map(|(k, (s, c))| (k, [s[0] / c as f32, s[1] / c as f32, s[2] / c as f32]))
-        .collect();
-    let mut cluster_id: HashMap<(u32, i32, i32, i32), usize> = HashMap::new();
-    let mut seen: HashSet<[usize; 3]> = HashSet::new();
-    let mut out = Vec::new();
-    for tri in &doc.tris {
-        let mat_id = *material_ids.get(tri.material.as_str()).unwrap_or(&0);
-        let mut keys = [(0u32, 0i32, 0i32, 0i32); 3];
-        for k in 0..3 {
-            let p = tri.pos[k];
-            keys[k] = (
-                mat_id,
-                grid_cell(p[0], mn[0], mx[0], n),
-                grid_cell(p[1], mn[1], mx[1], n),
-                grid_cell(p[2], mn[2], mx[2], n),
-            );
+    if faces.len() < 8 {
+        return doc.clone();
+    }
+    let alive_start = faces.len();
+
+    // Face plane quadrics (area weighted) + boundary edge quadrics.
+    let mut edge_faces: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+    for (fid, f) in faces.iter().enumerate() {
+        let p = [verts[f.v[0]].pos, verts[f.v[1]].pos, verts[f.v[2]].pos];
+        let Some((n, area)) = face_normal(p[0], p[1], p[2]) else {
+            continue;
+        };
+        let d = -dot3(n, p[0]);
+        let q = quadric_plane(n, d, area);
+        for &id in &f.v {
+            quadric_add(&mut verts[id].q, &q);
         }
-        if keys[0] == keys[1] || keys[1] == keys[2] || keys[0] == keys[2] {
+        for e in 0..3 {
+            let i0 = f.v[e];
+            let i1 = f.v[(e + 1) % 3];
+            let key = if i0 < i1 { (i0, i1) } else { (i1, i0) };
+            edge_faces.entry(key).or_default().push((fid, e));
+        }
+    }
+    for (key, inc) in &edge_faces {
+        if inc.len() != 1 {
             continue;
         }
-        let mut ids = [0usize; 3];
-        for k in 0..3 {
-            let next = cluster_id.len();
-            ids[k] = *cluster_id.entry(keys[k]).or_insert(next);
-        }
-        let mut sorted = ids;
-        sorted.sort_unstable();
-        if !seen.insert(sorted) {
+        let (fid, e) = inc[0];
+        let f = &faces[fid];
+        let p0 = verts[f.v[e]].pos;
+        let p1 = verts[f.v[(e + 1) % 3]].pos;
+        let edge = sub3(p1, p0);
+        let elen = norm3(edge);
+        if elen <= 1e-9 {
             continue;
         }
-        let verts = [0, 1, 2].map(|k| {
-            let avg = geo_pos.get(&keys[k]).copied().unwrap_or(tri.pos[k]);
-            replace_vertex_position(&tri.verts[k], avg)
+        if let Some(bn) = normalize3(cross3(edge, f.normal)) {
+            let d = -dot3(bn, p0);
+            // Strong boundary constraint; keeps open edges/hair cards intact.
+            let q = quadric_plane(bn, d, elen * elen * 4.0);
+            quadric_add(&mut verts[key.0].q, &q);
+            quadric_add(&mut verts[key.1].q, &q);
+        }
+    }
+
+    let edge_exists = |a: usize, b: usize, verts: &[QVert], faces: &[QFaceState]| -> bool {
+        if !verts[a].alive || !verts[b].alive || a == b {
+            return false;
+        }
+        for &fid in &verts[a].faces {
+            let f = &faces[fid];
+            if !f.alive {
+                continue;
+            }
+            if f.v.contains(&b) {
+                return true;
+            }
+        }
+        false
+    };
+
+    let valid_collapse = |remove: usize,
+                          keep: usize,
+                          p: [f64; 3],
+                          verts: &[QVert],
+                          faces: &[QFaceState]|
+     -> bool {
+        let mut seen: Vec<usize> = Vec::new();
+        for &fid in verts[remove].faces.iter().chain(verts[keep].faces.iter()) {
+            if seen.contains(&fid) {
+                continue;
+            }
+            let f = &faces[fid];
+            if !f.alive {
+                continue;
+            }
+            seen.push(fid);
+            if !(f.v.contains(&remove) || f.v.contains(&keep)) {
+                continue;
+            }
+            // Faces containing both endpoints degenerate and are removed by
+            // the collapse; they do not need to stay non-degenerate.
+            if f.v.contains(&remove) && f.v.contains(&keep) {
+                continue;
+            }
+            let mut pts = [
+                verts[f.v[0]].pos,
+                verts[f.v[1]].pos,
+                verts[f.v[2]].pos,
+            ];
+            for k in 0..3 {
+                if f.v[k] == remove || f.v[k] == keep {
+                    pts[k] = p;
+                }
+            }
+            let (n, area2) = match face_normal(pts[0], pts[1], pts[2]) {
+                Some(v) => v,
+                None => return false,
+            };
+            if area2 < 1e-9 {
+                return false;
+            }
+            if dot3(n, f.normal) < 0.25 {
+                return false;
+            }
+        }
+        true
+    };
+
+    let compute_candidate = |a: usize,
+                             b: usize,
+                             verts: &[QVert],
+                             faces: &[QFaceState]|
+     -> Option<Candidate> {
+        if !edge_exists(a, b, verts, faces) {
+            return None;
+        }
+        let pa = verts[a].pos;
+        let pb = verts[b].pos;
+        let mut q = [0.0f64; Q_LEN];
+        for i in 0..Q_LEN {
+            q[i] = verts[a].q[i] + verts[b].q[i];
+        }
+        let aa = [
+            [q[0], q[1], q[2]],
+            [q[1], q[4], q[5]],
+            [q[2], q[5], q[7]],
+        ];
+        let bb = [-q[3], -q[6], -q[8]];
+        let mid = [
+            (pa[0] + pb[0]) * 0.5,
+            (pa[1] + pb[1]) * 0.5,
+            (pa[2] + pb[2]) * 0.5,
+        ];
+        let mut cand_pts = vec![pa, pb, mid];
+        if let Some(opt) = solve_3x3(aa, bb) {
+            if opt.iter().all(|v| v.is_finite()) {
+                let elen = norm3(sub3(pb, pa));
+                let lo = [
+                    pa[0].min(pb[0]) - elen,
+                    pa[1].min(pb[1]) - elen,
+                    pa[2].min(pb[2]) - elen,
+                ];
+                let hi = [
+                    pa[0].max(pb[0]) + elen,
+                    pa[1].max(pb[1]) + elen,
+                    pa[2].max(pb[2]) + elen,
+                ];
+                if (0..3).all(|k| opt[k] >= lo[k] && opt[k] <= hi[k]) {
+                    cand_pts.push(opt);
+                }
+            }
+        }
+        let mut best: Option<(f64, [f64; 3])> = None;
+        for p in cand_pts {
+            if !valid_collapse(a, b, p, verts, faces) || !valid_collapse(b, a, p, verts, faces) {
+                continue;
+            }
+            let e = quadric_error(&q, p).max(0.0);
+            if best.map(|(be, _)| e < be).unwrap_or(true) {
+                best = Some((e, p));
+            }
+        }
+        let (cost, pos) = best?;
+        // Collapse into the vertex with more incident faces (ties: higher id
+        // keeps vertices stable) but evaluate both directions' flips.
+        let (keep, remove) = if verts[a].faces.len() >= verts[b].faces.len() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        Some(Candidate {
+            cost,
+            a,
+            b,
+            va: verts[a].version,
+            vb: verts[b].version,
+            pos,
+            keep,
+            remove,
+        })
+    };
+
+    // Initial heap with all edges from faces.
+    let mut heap: BinaryHeap<Candidate> = BinaryHeap::new();
+    let mut edges_seen: HashSet<(usize, usize)> = HashSet::new();
+    for f in &faces {
+        for e in 0..3 {
+            let i0 = f.v[e];
+            let i1 = f.v[(e + 1) % 3];
+            let key = if i0 < i1 { (i0, i1) } else { (i1, i0) };
+            if edges_seen.insert(key) {
+                if let Some(c) = compute_candidate(i0, i1, &verts, &faces) {
+                    heap.push(c);
+                }
+            }
+        }
+    }
+
+    if std::env::var_os("CROWBARRS_QEM_DEBUG").is_some() {
+        eprintln!("QEM: orig={} kept={} target={} heap={} verts={}", orig_faces, alive_start, target, heap.len(), verts.len());
+    }
+    let mut alive_faces = alive_start;
+    let mut popped = 0usize;
+    let mut skipped = 0usize;
+    while alive_faces > target {
+        let Some(c) = heap.pop() else { break };
+        popped += 1;
+        if c.va != verts[c.a].version || c.vb != verts[c.b].version {
+            skipped += 1;
+            continue;
+        }
+        if !verts[c.a].alive || !verts[c.b].alive {
+            continue;
+        }
+        if !edge_exists(c.a, c.b, &verts, &faces) {
+            continue;
+        }
+        let keep = c.keep;
+        let remove = c.remove;
+        // Re-validate with current state (positions/quadrics may have changed).
+        let Some(cur) = compute_candidate(c.a, c.b, &verts, &faces) else {
+            skipped += 1;
+            continue;
+        };
+        let _ = cur;
+        if !valid_collapse(remove, keep, c.pos, &verts, &faces)
+            || !valid_collapse(keep, remove, c.pos, &verts, &faces)
+        {
+            // Retry with freshly computed candidate (vertex versions could be
+            // unchanged if only quadrics changed, which is rare).
+            continue;
+        }
+
+        verts[keep].pos = c.pos;
+        let removed_q = verts[remove].q;
+        quadric_add(&mut verts[keep].q, &removed_q);
+        verts[remove].alive = false;
+        verts[keep].version = verts[keep].version.wrapping_add(1);
+        verts[remove].version = verts[remove].version.wrapping_add(1);
+
+        let removed_faces = std::mem::take(&mut verts[remove].faces);
+        for fid in removed_faces {
+            if !faces[fid].alive {
+                continue;
+            }
+            // Replace the removed vertex in this face.
+            let mut dup = false;
+            for k in 0..3 {
+                if faces[fid].v[k] == remove {
+                    faces[fid].v[k] = keep;
+                }
+            }
+            // If keep appears more than once the face is degenerate.
+            for i in 0..3 {
+                for j in (i + 1)..3 {
+                    if faces[fid].v[i] == faces[fid].v[j] {
+                        dup = true;
+                    }
+                }
+            }
+            if dup {
+                faces[fid].alive = false;
+                alive_faces = alive_faces.saturating_sub(1);
+            } else {
+                faces[fid].alive = true;
+                verts[keep].faces.push(fid);
+            }
+        }
+        // Remove dead faces from keep's list occasionally; not required.
+        // Recompute face normals? We keep original normal for flip checks;
+        // update normals of modified faces for subsequent checks.
+        for &fid in &verts[keep].faces {
+            let f = &faces[fid];
+            if f.alive {
+                if let Some((n, _)) = face_normal(
+                    verts[f.v[0]].pos,
+                    verts[f.v[1]].pos,
+                    verts[f.v[2]].pos,
+                ) {
+                    faces[fid].normal = n;
+                }
+            }
+        }
+        // Push updated edges around keep, bump neighbor versions so stale
+        // queued candidates are ignored.
+        let keep_faces = verts[keep].faces.clone();
+        let mut neighbors: Vec<usize> = Vec::new();
+        for &fid in &keep_faces {
+            let f = &faces[fid];
+            if !f.alive {
+                continue;
+            }
+            for &v in &f.v {
+                if v != keep && verts[v].alive && !neighbors.contains(&v) {
+                    neighbors.push(v);
+                }
+            }
+        }
+        for &nb in &neighbors {
+            verts[nb].version = verts[nb].version.wrapping_add(1);
+        }
+        // Deduplicate keep's face list to keep iteration bounded.
+        {
+            let mut seen = HashSet::new();
+            verts[keep].faces.retain(|&fid| seen.insert(fid));
+        }
+        for nb in neighbors {
+            if let Some(nc) = compute_candidate(keep, nb, &verts, &faces) {
+                heap.push(nc);
+            }
+        }
+        // Faces that referenced remove now reference keep; their other
+        // neighbor pairs also changed, queue edges around them as needed.
+        let _ = &mut edges_seen;
+    }
+
+    if std::env::var_os("CROWBARRS_QEM_DEBUG").is_some() {
+        eprintln!("QEM done: alive={} popped={} skipped={}", alive_faces, popped, skipped);
+    }
+    let mut out_tris = Vec::with_capacity(alive_faces.max(1));
+    for f in &faces {
+        if !f.alive {
+            continue;
+        }
+        let p = [
+            [
+                verts[f.v[0]].pos[0] as f32,
+                verts[f.v[0]].pos[1] as f32,
+                verts[f.v[0]].pos[2] as f32,
+            ],
+            [
+                verts[f.v[1]].pos[0] as f32,
+                verts[f.v[1]].pos[1] as f32,
+                verts[f.v[1]].pos[2] as f32,
+            ],
+            [
+                verts[f.v[2]].pos[0] as f32,
+                verts[f.v[2]].pos[1] as f32,
+                verts[f.v[2]].pos[2] as f32,
+            ],
+        ];
+        let verts_out = [
+            replace_vertex_position(&f.face.lines[0], p[0]),
+            replace_vertex_position(&f.face.lines[1], p[1]),
+            replace_vertex_position(&f.face.lines[2], p[2]),
+        ];
+        out_tris.push(SmdTri {
+            material: f.face.material.clone(),
+            verts: verts_out,
+            pos: p,
         });
-        out.push(SmdTri {
-            material: tri.material.clone(),
-            verts,
-            pos: tri.pos,
-        });
+    }
+    if out_tris.is_empty() {
+        return doc.clone();
     }
     SmdDoc {
         prefix: doc.prefix.clone(),
-        tris: out,
+        tris: out_tris,
     }
 }
 
 /// Simplify a triangle mesh to roughly `ratio` of its original triangle
-/// count using vertex clustering. The SMD nodes/skeleton prefix is copied
+/// count using QEM edge collapse. The SMD nodes/skeleton prefix is copied
 /// verbatim so bone indices and weights stay valid for Source LODs.
 fn simplify_doc(doc: &SmdDoc, ratio: f32) -> SmdDoc {
-    let orig = doc.tris.len();
-    if orig < 4 {
-        return doc.clone();
-    }
-    let mut mn = [f32::INFINITY; 3];
-    let mut mx = [f32::NEG_INFINITY; 3];
-    for tri in &doc.tris {
-        for p in &tri.pos {
-            for c in 0..3 {
-                mn[c] = mn[c].min(p[c]);
-                mx[c] = mx[c].max(p[c]);
-            }
-        }
-    }
-    if !mn[0].is_finite() {
-        return doc.clone();
-    }
-    let target = ((orig as f32) * ratio).round().max(1.0) as usize;
-    let candidates = [
-        1u32, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 128, 160, 192, 256,
-    ];
-    let mut results: Vec<(usize, SmdDoc)> = Vec::new();
-    for n in candidates {
-        let d = simplify_with_grid(doc, n, mn, mx);
-        if d.tris.is_empty() {
-            continue;
-        }
-        results.push((d.tris.len(), d));
-    }
-    let reduced: Vec<&(usize, SmdDoc)> = results.iter().filter(|(c, _)| *c < orig).collect();
-    if reduced.is_empty() {
-        return doc.clone();
-    }
-    // Prefer the densest result that does not exceed the target, else the
-    // smallest non-empty result (still fewer triangles than the original).
-    if let Some(best) = reduced
-        .iter()
-        .filter(|(c, _)| *c <= target)
-        .max_by_key(|(c, _)| *c)
-    {
-        return best.1.clone();
-    }
-    reduced
-        .iter()
-        .min_by_key(|(c, _)| *c)
-        .map(|(_, d)| d.clone())
-        .unwrap_or_else(|| doc.clone())
+    simplify_with_qem(doc, ratio)
 }
 
 fn strip_comments(text: &str) -> String {

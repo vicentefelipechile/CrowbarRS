@@ -18,27 +18,36 @@ pub struct VtxModel {
     pub lods: Vec<VtxLod>,
 }
 
-fn parse_mesh(r: &Reader<'_>, mesh_base: usize) -> Result<MeshTris> {
+fn parse_mesh(r: &Reader<'_>, mesh_base: usize, extra_fields: bool) -> Result<MeshTris> {
     let sg_count = r.i32_at(mesh_base);
     let sg_off = r.i32_at(mesh_base + 4) as usize;
     let mut tris = Vec::new();
     if sg_count <= 0 || sg_off == 0 {
         return Ok(MeshTris { tris });
     }
+    // SourceVtxFile07 strip group record: 6 ints + flags byte (25 bytes),
+    // plus two extra ints (topologyIndexCount/Offset) in newer compilers.
+    let sg_stride = if extra_fields { 33usize } else { 25usize };
     for s in 0..sg_count as usize {
-        let sg = mesh_base + sg_off + s * 25;
-        if sg + 25 > r.data.len() {
+        let sg = mesh_base + sg_off + s * sg_stride;
+        if sg + sg_stride > r.data.len() {
             break;
         }
         let v_count = r.i32_at(sg);
         let v_off = r.i32_at(sg + 4) as usize;
         let i_count = r.i32_at(sg + 8);
         let i_off = r.i32_at(sg + 12) as usize;
+        // Strip groups without a vertex list (e.g. some flexed/delta groups)
+        // are skipped by Crowbar++ as well; their index buffer alone is not
+        // a valid triangle mesh.
+        if v_count <= 0 || v_off == 0 || i_count <= 0 || i_off == 0 {
+            continue;
+        }
         // strip-group vertices: 3 bone-weight idx bytes, boneCount byte,
         // originalMeshVertexIndex u16, 3 boneId bytes = 9 bytes (v7)
         let mut orig: Vec<u32> = Vec::new();
         let vbase = sg + v_off;
-        for v in 0..v_count.max(0) as usize {
+        for v in 0..v_count as usize {
             let at = vbase + v * 9;
             if at + 9 <= r.data.len() {
                 orig.push(r.i16_at(at + 4) as u16 as u32);
@@ -46,7 +55,7 @@ fn parse_mesh(r: &Reader<'_>, mesh_base: usize) -> Result<MeshTris> {
         }
         let ibase = sg + i_off;
         let mut indices: Vec<u16> = Vec::new();
-        for i in 0..i_count.max(0) as usize {
+        for i in 0..i_count as usize {
             let at = ibase + i * 2;
             if at + 2 <= r.data.len() {
                 indices.push(r.i16_at(at) as u16);
@@ -284,7 +293,17 @@ pub fn parse_all(data: &[u8], titanfall: bool) -> Result<Vec<Vec<VtxModel>>> {
     if bp_count <= 0 || bp_count > 1024 {
         bail!("implausible VTX body part count {}", bp_count);
     }
-    let mut bodyparts = Vec::new();
+    // First pass: locate all mesh records and detect whether strip groups
+    // carry the extra topologyIndexCount/Offset fields (33-byte records).
+    #[derive(Clone)]
+    struct RawMesh {
+        pos: usize,
+        sg_count: usize,
+        sg_off: usize,
+    }
+    let mut raw: Vec<Vec<Vec<(f32, Vec<RawMesh>)>>> = Vec::new();
+    let mut first_mesh: Option<RawMesh> = None;
+    let mut second_mesh_pos: Option<usize> = None;
     for bi in 0..bp_count as usize {
         let bp = bp_off + bi * 8;
         if bp + 8 > data.len() {
@@ -313,17 +332,70 @@ pub fn parse_all(data: &[u8], titanfall: bool) -> Result<Vec<Vec<VtxModel>>> {
                 for mei in 0..mesh_count.max(0) as usize {
                     let mesh_base = lb + mesh_off + mei * 9;
                     if mesh_base + 9 <= data.len() {
-                        meshes.push(parse_mesh(&r, mesh_base)?);
+                        let sg_count = r.i32_at(mesh_base).max(0) as usize;
+                        let sg_off = r.i32_at(mesh_base + 4) as usize;
+                        if sg_count > 0 && sg_off != 0 {
+                            let rm = RawMesh {
+                                pos: mesh_base,
+                                sg_count,
+                                sg_off,
+                            };
+                            if first_mesh.is_none() {
+                                first_mesh = Some(rm.clone());
+                            } else if second_mesh_pos.is_none() {
+                                second_mesh_pos = Some(mesh_base + sg_off);
+                            }
+                            meshes.push(rm);
+                        }
                     }
                 }
-                lods.push(VtxLod {
+                lods.push((switch_point, meshes));
+            }
+            models.push(lods);
+        }
+        raw.push(models);
+    }
+    let mut extra_fields = false;
+    if let Some(first) = &first_mesh {
+        let expected = first.pos + first.sg_off + first.sg_count * 25;
+        if let Some(second_pos) = second_mesh_pos {
+            if second_pos != expected {
+                extra_fields = true;
+            }
+        } else {
+            // Only one mesh with strip groups: compare the expected end of
+            // the strip-group header list with the first strip data offset.
+            let sg0 = first.pos + first.sg_off;
+            if sg0 + 25 <= data.len() {
+                let strip_count = r.i32_at(sg0 + 16);
+                let strip_off = r.i32_at(sg0 + 20) as usize;
+                if strip_count > 0 && strip_off != 0 {
+                    let actual_strip_start = sg0 + strip_off;
+                    if actual_strip_start != expected {
+                        extra_fields = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut bodyparts = Vec::new();
+    for models in raw {
+        let mut out_models = Vec::new();
+        for lods in models {
+            let mut out_lods = Vec::new();
+            for (switch_point, meshes) in lods {
+                let mut out_meshes = Vec::new();
+                for rm in meshes {
+                    out_meshes.push(parse_mesh(&r, rm.pos, extra_fields)?);
+                }
+                out_lods.push(VtxLod {
                     switch_point,
-                    meshes,
+                    meshes: out_meshes,
                 });
             }
-            models.push(VtxModel { lods });
+            out_models.push(VtxModel { lods: out_lods });
         }
-        bodyparts.push(models);
+        bodyparts.push(out_models);
     }
     Ok(bodyparts)
 }
