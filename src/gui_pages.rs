@@ -629,7 +629,7 @@ impl App {
                     ui,
                     "LOD switch distances (Hammer units)",
                     &mut self.settings.compile_auto_lod_distances,
-                    "Comma separated, e.g. 100,250,500 (LOD1, LOD2, LOD3)",
+                    "Comma separated, e.g. 300,500,800 (LOD1, LOD2, LOD3)",
                 );
             });
         });

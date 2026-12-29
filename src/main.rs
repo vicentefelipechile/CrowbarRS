@@ -164,7 +164,7 @@ enum Command {
         #[arg(long)]
         auto_lod_levels: Option<u32>,
         /// Comma-separated LOD switch distances in Hammer units,
-        /// e.g. "100,250,500" (default from settings)
+        /// e.g. "300,500,800" (default from settings)
         #[arg(long)]
         auto_lod_distances: Option<String>,
         /// Output path option: game_models_folder, work_folder, subfolder

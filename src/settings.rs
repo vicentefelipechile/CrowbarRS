@@ -189,7 +189,7 @@ impl Default for Settings {
             compile_qci_file_name: "DefineBones".to_string(),
             compile_auto_lod: false,
             compile_auto_lod_levels: "2".to_string(),
-            compile_auto_lod_distances: "100,250,500".to_string(),
+            compile_auto_lod_distances: "300,500,800".to_string(),
             pack_options_text: String::new(),
             pack_ignore_whitelist_warnings: false,
             pack_log: false,

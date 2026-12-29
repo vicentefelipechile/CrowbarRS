@@ -12,15 +12,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Default LOD switch distances in Hammer units (1 unit ~= 1 inch).
-/// 100 units is roughly third-person camera distance, so LOD0 stays
-/// visible at close range and LOD1/LOD2 take over as entities get far.
-pub const DEFAULT_LOD_DISTANCES: [f32; 3] = [100.0, 250.0, 500.0];
+/// Defaults chosen for GMod/Source gameplay: LOD0 stays visible at
+/// close range and LOD1/LOD2/LOD3 take over for mid/far distances.
+pub const DEFAULT_LOD_DISTANCES: [f32; 3] = [300.0, 500.0, 800.0];
 
 pub fn default_lod_distances() -> Vec<f32> {
     DEFAULT_LOD_DISTANCES.to_vec()
 }
 
-/// Parse comma/space separated positive distances, e.g. "100,250,500".
+/// Parse comma/space separated positive distances, e.g. "300,500,800".
 pub fn parse_lod_distances(text: &str) -> Result<Vec<f32>> {
     let mut out = Vec::new();
     for part in text.split(|c: char| c == ',' || c.is_whitespace()) {
@@ -776,8 +776,8 @@ mod tests {
         let res = generate_auto_lod_for_qc(&qc_path, qc, 2).unwrap();
         assert!(!res.skipped);
         assert_eq!(res.generated.len(), 2);
-        assert!(res.qc_text.contains("$lod 100"));
-        assert!(res.qc_text.contains("$lod 250"));
+        assert!(res.qc_text.contains("$lod 300"));
+        assert!(res.qc_text.contains("$lod 500"));
         assert!(res
             .qc_text
             .contains("replacemodel \"cube.smd\" \"cube_lod1.smd\""));
