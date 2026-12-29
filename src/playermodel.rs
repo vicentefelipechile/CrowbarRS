@@ -402,11 +402,11 @@ pub fn load_gmod_anim(
         .with_context(|| format!("parsing {}", model_path.display()))?;
     let game_dir = find_game_dir(model_path, game_dir);
     let own_ani = model_path.with_extension("ani");
-    let own_ani = std::fs::read(&own_ani).ok();
+    let target_ani = std::fs::read(&own_ani).ok();
     let target_asset = SourceAsset {
         display: model_path.display().to_string(),
-        bytes: target_bytes,
-        ani: own_ani,
+        bytes: target_bytes.clone(),
+        ani: target_ani.clone(),
         mdl: target_mdl.clone(),
     };
     let (source, pick) = load_activity_from(target_asset, &activity, game_dir.as_deref(), 6)?;
@@ -427,7 +427,78 @@ pub fn load_gmod_anim(
         let _ = std::fs::write(p, &smd_text);
     }
     let named_frames = parse_named_animation_smd(&smd_text)?;
-    // Retarget onto the playermodel skeleton by bone name.
+    // Source animations are absolute local transforms: the included
+    // m_anm animation forces its own (tall ValveBiped) bone positions.
+    // Custom-proportion playermodels compensate with an autoplay delta
+    // sequence (usually "proportions", flags autoplay|delta) that is
+    // layered additively over the base animation (CalcBonePosition adds
+    // the decoded delta to the animated bone). Reproduce that layering
+    // here so chibi playermodels keep their own proportions exactly as
+    // they do in game.
+    let mut delta_layers: Vec<Vec<HashMap<String, ([f32; 3], [f32; 3])>>> = Vec::new();
+    let root_names: Vec<String> = target_mdl
+        .bones
+        .iter()
+        .filter(|b| b.parent < 0)
+        .map(|b| b.name.clone())
+        .collect();
+    for seq in &target_mdl.seq_details {
+        if seq.flags & 0x8 == 0 || seq.flags & 0x4 == 0 {
+            continue;
+        }
+        let Some(&ai16) = seq.anim_indexes.first() else {
+            continue;
+        };
+        if ai16 < 0 {
+            continue;
+        }
+        let ai = ai16 as usize;
+        let Some(desc) = target_mdl.animations.get(ai) else {
+            continue;
+        };
+        let layer_text = match crate::anim::write_animation_smd_with_ani(
+            &target_mdl,
+            &target_bytes,
+            target_ani.as_deref(),
+            desc,
+        ) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let mut frames = parse_named_animation_smd(&layer_text)?;
+        // The SMD exporter always applies the root-bone yaw adjustment
+        // (-90°); a delta animation has no root rest rotation, so undo
+        // it on the root bone for additive layering.
+        for frame in &mut frames {
+            for root in &root_names {
+                if let Some((_pos, rot)) = frame.get_mut(root) {
+                    rot[2] += 90.0;
+                }
+            }
+        }
+        if !frames.is_empty() {
+            delta_layers.push(frames);
+        }
+    }
+    if let Ok(p) = std::env::var("CROWBARRS_DEBUG_WALK_DELTAS") {
+        let mut lines = String::new();
+        for (li, layer) in delta_layers.iter().enumerate() {
+            lines.push_str(&format!("layer {}: {} frames\n", li, layer.len()));
+            if let Some(f) = layer.first() {
+                for (name, (pos, rot)) in f {
+                    if pos.iter().any(|v| v.abs() > 1e-4)
+                        || rot.iter().any(|v| v.abs() > 1e-4)
+                    {
+                        lines.push_str(&format!(
+                            "  {} pos={:?} rot={:?}\n",
+                            name, pos, rot
+                        ));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::write(p, lines);
+    }
     let mut matched_bones = 0usize;
     if let Some(sf) = named_frames.first() {
         for b in &target_mdl.bones {
@@ -442,14 +513,36 @@ pub fn load_gmod_anim(
             source.display
         );
     }
+    let rad_to_deg = 180.0f32 / std::f32::consts::PI;
     let mut out_frames: Vec<HashMap<i32, ([f32; 3], [f32; 3])>> =
         Vec::with_capacity(named_frames.len());
-    for sf in &named_frames {
+    for (fi, sf) in named_frames.iter().enumerate() {
         let mut tf: HashMap<i32, ([f32; 3], [f32; 3])> = HashMap::new();
-        for (i, b) in target_mdl.bones.iter().enumerate() {
-            if let Some(&tr) = sf.get(&b.name) {
-                tf.insert(i as i32, tr);
+        for (i, tb) in target_mdl.bones.iter().enumerate() {
+            let (mut pos, mut rot) = if let Some(&(p, r)) = sf.get(&tb.name) {
+                (p, r)
+            } else {
+                (
+                    tb.pos,
+                    [
+                        tb.rotation[0] * rad_to_deg,
+                        tb.rotation[1] * rad_to_deg,
+                        tb.rotation[2] * rad_to_deg,
+                    ],
+                )
+            };
+            for layer in &delta_layers {
+                let df = &layer[fi % layer.len()];
+                if let Some(&(dp, dr)) = df.get(&tb.name) {
+                    for c in 0..3 {
+                        pos[c] += dp[c];
+                        let mut d = dr[c];
+                        d = ((d + 180.0).rem_euclid(360.0)) - 180.0;
+                        rot[c] += d;
+                    }
+                }
             }
+            tf.insert(i as i32, (pos, rot));
         }
         out_frames.push(tf);
     }
