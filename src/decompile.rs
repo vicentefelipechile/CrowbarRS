@@ -1006,7 +1006,11 @@ pub fn decompile_model_with_settings(
                             .collect()
                     })
                     .unwrap_or_default();
-                let verts = vvd.fixed_by_lod(lod_idx);
+                // Crowbar++ reference always resolves VTX LOD vertex indexes
+                // against the LOD0 fixed vertex list (SetupFixedVertexes(0));
+                // using fixed_by_lod(lod_idx) here mixes LOD0/LOD1 vertex
+                // pools and corrupts LOD1+ SMD geometry.
+                let verts = vvd.fixed_by_lod(0);
                 let mats = material_names_for(
                     &mdl,
                     &flat,
