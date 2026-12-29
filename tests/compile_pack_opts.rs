@@ -39,6 +39,7 @@ fn compile_options_args_log_and_definebones() {
         qci_file_name: "MyBones".to_string(),
         auto_lod: false,
         auto_lod_levels: 2,
+        auto_lod_distances: crowbar_rs::autolod::default_lod_distances(),
     };
     let out = compile_qc_with_options(&qc, None, None, Some(&fake), &[], &opts).unwrap();
     for expect in [
@@ -85,6 +86,7 @@ fn compile_options_args_log_and_definebones() {
         qci_file_name: String::new(),
         auto_lod: false,
         auto_lod_levels: 2,
+        auto_lod_distances: crowbar_rs::autolod::default_lod_distances(),
     };
     let qc2 = root.join("plain.qc");
     std::fs::write(&qc2, b"x").unwrap();

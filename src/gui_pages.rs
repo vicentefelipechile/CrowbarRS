@@ -625,6 +625,12 @@ impl App {
                     ],
                     "",
                 );
+                text_field(
+                    ui,
+                    "LOD switch distances (Hammer units)",
+                    &mut self.settings.compile_auto_lod_distances,
+                    "Comma separated, e.g. 100,250,500 (LOD1, LOD2, LOD3)",
+                );
             });
         });
         card(ui, ph::GEAR, "Compiler options", |ui| {

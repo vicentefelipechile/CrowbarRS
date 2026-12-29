@@ -42,6 +42,7 @@ pub struct CompileOptions {
     pub qci_file_name: String,
     pub auto_lod: bool,
     pub auto_lod_levels: u32,
+    pub auto_lod_distances: Vec<f32>,
 }
 
 impl Default for CompileOptions {
@@ -58,6 +59,7 @@ impl Default for CompileOptions {
             qci_file_name: "DefineBones".to_string(),
             auto_lod: false,
             auto_lod_levels: 2,
+            auto_lod_distances: crate::autolod::default_lod_distances(),
         }
     }
 }
@@ -198,7 +200,12 @@ pub fn compile_qc_with_options(
     let mut auto_lod_files: Vec<PathBuf> = Vec::new();
     if opts.auto_lod {
         if let Some(orig) = &original_qc {
-            let res = crate::autolod::generate_auto_lod_for_qc(qc, orig, opts.auto_lod_levels)?;
+            let res = crate::autolod::generate_auto_lod_for_qc_with_distances(
+                qc,
+                orig,
+                opts.auto_lod_levels,
+                &opts.auto_lod_distances,
+            )?;
             auto_lod_files = res.generated;
             if !res.skipped {
                 working_qc = Some(res.qc_text);

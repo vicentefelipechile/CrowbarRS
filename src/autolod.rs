@@ -11,6 +11,37 @@ use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// Default LOD switch distances in Hammer units (1 unit ~= 1 inch).
+/// 100 units is roughly third-person camera distance, so LOD0 stays
+/// visible at close range and LOD1/LOD2 take over as entities get far.
+pub const DEFAULT_LOD_DISTANCES: [f32; 3] = [100.0, 250.0, 500.0];
+
+pub fn default_lod_distances() -> Vec<f32> {
+    DEFAULT_LOD_DISTANCES.to_vec()
+}
+
+/// Parse comma/space separated positive distances, e.g. "100,250,500".
+pub fn parse_lod_distances(text: &str) -> Result<Vec<f32>> {
+    let mut out = Vec::new();
+    for part in text.split(|c: char| c == ',' || c.is_whitespace()) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let v: f32 = p
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid LOD distance: {}", p))?;
+        if !v.is_finite() || v <= 0.0 {
+            bail!("LOD distances must be positive numbers");
+        }
+        out.push(v);
+    }
+    if out.is_empty() {
+        bail!("no LOD distances given");
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct SmdTri {
     material: String,
@@ -549,6 +580,15 @@ pub fn generate_auto_lod_for_qc(
     qc_text: &str,
     levels: u32,
 ) -> Result<AutoLodResult> {
+    generate_auto_lod_for_qc_with_distances(qc, qc_text, levels, &default_lod_distances())
+}
+
+pub fn generate_auto_lod_for_qc_with_distances(
+    qc: &Path,
+    qc_text: &str,
+    levels: u32,
+    distances: &[f32],
+) -> Result<AutoLodResult> {
     if qc_text.trim().is_empty() {
         bail!("Auto-LOD: QC {} is empty", qc.display());
     }
@@ -581,8 +621,15 @@ pub fn generate_auto_lod_for_qc(
         );
     }
     let levels = levels.clamp(1, 3);
-    let distances: [f32; 3] = [14.0, 28.0, 50.0];
     let ratios: [f32; 3] = [0.68, 0.42, 0.26];
+    let mut lod_distances: [f32; 3] = DEFAULT_LOD_DISTANCES;
+    for (i, slot) in lod_distances.iter_mut().enumerate() {
+        if let Some(v) = distances.get(i) {
+            if v.is_finite() && *v > 0.0 {
+                *slot = *v;
+            }
+        }
+    }
 
     struct ModelLods {
         token: String,
@@ -642,7 +689,7 @@ pub fn generate_auto_lod_for_qc(
     }
     qc_out.push_str("\n// CrowbarRS auto-generated LOD models\n");
     for li in 0..levels as usize {
-        qc_out.push_str(&format!("$lod {:.0}\n{{\n", distances[li]));
+        qc_out.push_str(&format!("$lod {}\n{{\n", lod_distances[li]));
         for m in &models {
             qc_out.push_str(&format!(
                 "\treplacemodel \"{}\" \"{}\"\n",
@@ -729,8 +776,8 @@ mod tests {
         let res = generate_auto_lod_for_qc(&qc_path, qc, 2).unwrap();
         assert!(!res.skipped);
         assert_eq!(res.generated.len(), 2);
-        assert!(res.qc_text.contains("$lod 14"));
-        assert!(res.qc_text.contains("$lod 28"));
+        assert!(res.qc_text.contains("$lod 100"));
+        assert!(res.qc_text.contains("$lod 250"));
         assert!(res
             .qc_text
             .contains("replacemodel \"cube.smd\" \"cube_lod1.smd\""));
@@ -745,6 +792,24 @@ mod tests {
         let res2 = generate_auto_lod_for_qc(&qc_path, &qc2, 2).unwrap();
         assert!(res2.skipped);
         assert_eq!(res2.qc_text, qc2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_lod_distances_are_used() {
+        let dir = std::env::temp_dir().join(format!("crowbarrs-autolod-dist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cube.smd"), sample_smd()).unwrap();
+        let qc_path = dir.join("test.qc");
+        let qc = "$modelname \"test/test.mdl\"\n$bodygroup \"body\"\n{\n\tstudio \"cube.smd\"\n}\n";
+        let ds = parse_lod_distances("75, 180, 450").unwrap();
+        let res = generate_auto_lod_for_qc_with_distances(&qc_path, qc, 2, &ds).unwrap();
+        assert!(res.qc_text.contains("$lod 75"));
+        assert!(res.qc_text.contains("$lod 180"));
+        assert!(!res.qc_text.contains("$lod 14"));
+        assert!(parse_lod_distances("0,100").is_err());
+        assert!(parse_lod_distances("abc").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

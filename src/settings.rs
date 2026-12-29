@@ -82,6 +82,7 @@ pub struct Settings {
     pub compile_qci_file_name: String,
     pub compile_auto_lod: bool,
     pub compile_auto_lod_levels: String,
+    pub compile_auto_lod_distances: String,
     pub pack_options_text: String,
     pub pack_ignore_whitelist_warnings: bool,
     pub pack_log: bool,
@@ -188,6 +189,7 @@ impl Default for Settings {
             compile_qci_file_name: "DefineBones".to_string(),
             compile_auto_lod: false,
             compile_auto_lod_levels: "2".to_string(),
+            compile_auto_lod_distances: "100,250,500".to_string(),
             pack_options_text: String::new(),
             pack_ignore_whitelist_warnings: false,
             pack_log: false,
@@ -360,6 +362,11 @@ pub fn load_settings() -> Settings {
             };
         } else if let Some(v) = line.strip_prefix("compileautolod=") {
             s.compile_auto_lod = parse_bool(v.trim());
+        } else if let Some(v) = line.strip_prefix("compileautoloddistances=") {
+            let val = v.trim();
+            if crate::autolod::parse_lod_distances(val).is_ok() {
+                s.compile_auto_lod_distances = val.to_string();
+            }
         } else if let Some(v) = line.strip_prefix("packoptions=") {
             s.pack_options_text = v.to_string();
         } else if let Some(v) = line.strip_prefix("packignorewhitelist=") {
@@ -576,7 +583,7 @@ pub fn save_settings(s: &Settings) -> Result<()> {
         s.compile_options_text.replace('\n', " ")
     ));
     out.push_str(&format!(
-        "compilenop4={}\ncompileverbose={}\ncompilelog={}\ncompiledefinebones={}\ncompiledefinebonescreate={}\ncompiledefinebonesoverwrite={}\ncompiledefinebonesmodifyqc={}\ncompileqcifile={}\ncompileautolod={}\ncompileautolodlevels={}\n",
+        "compilenop4={}\ncompileverbose={}\ncompilelog={}\ncompiledefinebones={}\ncompiledefinebonescreate={}\ncompiledefinebonesoverwrite={}\ncompiledefinebonesmodifyqc={}\ncompileqcifile={}\ncompileautolod={}\ncompileautolodlevels={}\ncompileautoloddistances={}\n",
         if s.compile_nop4 { 1 } else { 0 },
         if s.compile_verbose { 1 } else { 0 },
         if s.compile_log { 1 } else { 0 },
@@ -586,7 +593,8 @@ pub fn save_settings(s: &Settings) -> Result<()> {
         if s.compile_define_bones_modify_qc { 1 } else { 0 },
         s.compile_qci_file_name.replace('\n', " "),
         if s.compile_auto_lod { 1 } else { 0 },
-        s.compile_auto_lod_levels
+        s.compile_auto_lod_levels,
+        s.compile_auto_lod_distances
     ));
     out.push_str(&format!(
         "packoptions={}\npackignorewhitelist={}\npacklog={}\npackmultifilevpk={}\npackgmatitle={}\npackgmatags={}\n",

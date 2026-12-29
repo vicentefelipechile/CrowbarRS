@@ -163,6 +163,10 @@ enum Command {
         /// Number of automatic LOD levels (1-3, default from settings)
         #[arg(long)]
         auto_lod_levels: Option<u32>,
+        /// Comma-separated LOD switch distances in Hammer units,
+        /// e.g. "100,250,500" (default from settings)
+        #[arg(long)]
+        auto_lod_distances: Option<String>,
         /// Output path option: game_models_folder, work_folder, subfolder
         #[arg(long)]
         output_option: Option<String>,
@@ -740,6 +744,7 @@ fn run() -> Result<()> {
             qci_file,
             auto_lod,
             auto_lod_levels,
+            auto_lod_distances,
             output_option,
             output_subfolder,
             work_path,
@@ -788,6 +793,13 @@ fn run() -> Result<()> {
                 auto_lod_levels: auto_lod_levels
                     .unwrap_or_else(|| s.compile_auto_lod_levels.parse().unwrap_or(2))
                     .clamp(1, 3),
+                auto_lod_distances: match auto_lod_distances {
+                    Some(text) => crowbar_rs::autolod::parse_lod_distances(&text)?,
+                    None => crowbar_rs::autolod::parse_lod_distances(
+                        &s.compile_auto_lod_distances,
+                    )
+                    .unwrap_or_else(|_| crowbar_rs::autolod::default_lod_distances()),
+                },
             };
             if compile_dir {
                 let results = tools::compile_folder_with_options(

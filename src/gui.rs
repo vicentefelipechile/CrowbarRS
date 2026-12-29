@@ -549,6 +549,10 @@ impl App {
                 .parse::<u32>()
                 .unwrap_or(2)
                 .clamp(1, 3),
+            auto_lod_distances: crate::autolod::parse_lod_distances(
+                &self.settings.compile_auto_lod_distances,
+            )
+            .unwrap_or_else(|_| crate::autolod::default_lod_distances()),
         };
         let recursive = self.settings.compile_recursive;
         let settings_for_folder = self.settings.clone();
