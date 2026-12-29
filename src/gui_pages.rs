@@ -1256,6 +1256,7 @@ impl App {
                             ui.selectable_value(&mut self.view_activity, a.to_string(), a);
                         }
                     });
+                ui.checkbox(&mut self.view_jigglebones, "Simular jigglebones");
                 if ui
                     .button(format!("{}  Load GMod animation", ph::PLAY))
                     .clicked()
@@ -1281,17 +1282,24 @@ impl App {
                             &path,
                             gd.as_deref(),
                             &self.view_activity,
+                            self.view_mesh.as_ref(),
+                            self.view_jigglebones,
                         ) {
                             Ok(ga) => {
                                 self.view_anim_info = format!(
-                                    "GMod {} · sequence '{}' / '{}' · {}/{} bones matched · {:.0} fps · {} frames",
+                                    "GMod {} · sequence '{}' / '{}' · {}/{} bones matched · {:.0} fps · {} frames · jigglebones: {}",
                                     ga.activity,
                                     ga.sequence,
                                     ga.animation,
                                     ga.matched_bones,
                                     ga.target_bones,
                                     ga.fps,
-                                    ga.clip.frames.len()
+                                    ga.clip.frames.len(),
+                                    if self.view_jigglebones {
+                                        format!("{} simulados", ga.jiggle_bones)
+                                    } else {
+                                        "desactivados".to_string()
+                                    }
                                 );
                                 self.status = format!(
                                     "Loaded GMod animation {} ({} frames) from {}",

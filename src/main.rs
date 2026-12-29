@@ -224,6 +224,9 @@ enum Command {
         /// walk, run, idle, crouchwalk, swim or jump
         #[arg(long, default_value = "walk")]
         activity: String,
+        /// Disable jigglebone simulation (tail/hair/cloth stay in rest pose)
+        #[arg(long, visible_alias = "disable-jigglbones")]
+        disable_jigglebones: bool,
         /// Also write a looping GIF of the whole animation (walk cycle)
         #[arg(long)]
         gif: Option<PathBuf>,
@@ -889,6 +892,7 @@ fn run() -> Result<()> {
             gmod_walk,
             game,
             activity,
+            disable_jigglebones,
             gif,
             textures,
         }) => {
@@ -898,6 +902,7 @@ fn run() -> Result<()> {
             let mut mesh = viewer::load_preview_mesh(&input)?;
             let mut gmod_anim: Option<crowbar_rs::playermodel::GmodAnim> = None;
             let mut plain_clip: Option<viewer::AnimClip> = None;
+            let mut plain_jiggle_bones = 0usize;
             if gmod_walk {
                 let ext = input
                     .extension()
@@ -910,10 +915,31 @@ fn run() -> Result<()> {
                     &input,
                     game.as_deref(),
                     &activity,
+                    Some(&mesh),
+                    !disable_jigglebones,
                 )?;
                 gmod_anim = Some(ga);
             } else if let Some(anim_path) = &anim {
-                plain_clip = Some(viewer::load_animation_smd(anim_path)?);
+                let mut clip = viewer::load_animation_smd(anim_path)?;
+                if !disable_jigglebones {
+                    let ext = input
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    if ext == "mdl" {
+                        if let Ok(data) = std::fs::read(&input) {
+                            if let Ok(mdl) = crowbar_rs::mdl::Mdl::parse(&data) {
+                                plain_jiggle_bones = crowbar_rs::jiggle::simulate_jigglebones(
+                                    Some(&mesh),
+                                    &mdl.bones,
+                                    &mut clip.frames,
+                                    clip.fps,
+                                );
+                            }
+                        }
+                    }
+                }
+                plain_clip = Some(clip);
             } else if gif.is_some() {
                 anyhow::bail!("--gif requires --gmod-walk or --anim");
             }
@@ -977,6 +1003,17 @@ fn run() -> Result<()> {
                     "  retargeted bones: {}/{} matched by name",
                     g.matched_bones, g.target_bones
                 );
+                if disable_jigglebones {
+                    println!("  jigglebones: disabled");
+                } else {
+                    println!("  jigglebones: {} simulated", g.jiggle_bones);
+                }
+            } else if plain_clip.is_some() && (disable_jigglebones || plain_jiggle_bones > 0) {
+                if disable_jigglebones {
+                    println!("  jigglebones: disabled");
+                } else {
+                    println!("  jigglebones: {} simulated", plain_jiggle_bones);
+                }
             }
             println!(
                 "  {} triangles, {} bones, {} material(s), {} texture(s) loaded",

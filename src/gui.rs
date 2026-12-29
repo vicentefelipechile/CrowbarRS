@@ -145,6 +145,7 @@ struct App {
     view_textures: std::collections::HashMap<String, egui::TextureHandle>,
     view_game: String,
     view_activity: String,
+    view_jigglebones: bool,
     view_anim_info: String,
 }
 
@@ -244,6 +245,7 @@ impl Default for App {
             view_textures: std::collections::HashMap::new(),
             view_game: std::env::var("CROWBARRS_GMOD_DIR").unwrap_or_default(),
             view_activity: "walk".to_string(),
+            view_jigglebones: true,
             view_anim_info: String::new(),
         };
         if let Ok(p) = std::env::var("CROWBARRS_VIEW_SMD") {

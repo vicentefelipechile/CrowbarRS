@@ -27,6 +27,7 @@ pub struct GmodAnim {
     pub fps: f32,
     pub matched_bones: usize,
     pub target_bones: usize,
+    pub jiggle_bones: usize,
 }
 
 /// Map a user-facing activity name to the GMod HL2MP activity used by
@@ -394,6 +395,8 @@ pub fn load_gmod_anim(
     model_path: &Path,
     game_dir: Option<&Path>,
     activity_name: &str,
+    mesh: Option<&crate::viewer::SmdMesh>,
+    simulate_jiggle: bool,
 ) -> Result<GmodAnim> {
     let activity = resolve_activity(activity_name)?;
     let target_bytes = std::fs::read(model_path)
@@ -547,6 +550,16 @@ pub fn load_gmod_anim(
         out_frames.push(tf);
     }
     let fps = if desc.fps > 0.0 { desc.fps } else { 30.0 };
+    let jiggle_bones = if simulate_jiggle {
+        crate::jiggle::simulate_jigglebones(
+            mesh,
+            &target_mdl.bones,
+            &mut out_frames,
+            fps,
+        )
+    } else {
+        0
+    };
     Ok(GmodAnim {
         clip: AnimClip {
             frames: out_frames,
@@ -559,5 +572,6 @@ pub fn load_gmod_anim(
         fps,
         matched_bones,
         target_bones: target_mdl.bones.len(),
+        jiggle_bones,
     })
 }

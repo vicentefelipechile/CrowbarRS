@@ -13,6 +13,7 @@ pub mod helpers;
 pub mod hfs;
 pub mod hfs_key;
 pub mod goldsrc;
+pub mod jiggle;
 pub mod lzham;
 pub mod mdl;
 pub mod mdl_old;
