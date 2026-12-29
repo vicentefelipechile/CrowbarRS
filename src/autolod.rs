@@ -136,16 +136,34 @@ fn grid_cell(v: f32, lo: f32, hi: f32, n: u32) -> i32 {
     (f.floor() as i32).clamp(0, (n - 1) as i32)
 }
 
+fn replace_vertex_position(line: &str, pos: [f32; 3]) -> String {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    let mut out = String::new();
+    for (i, t) in toks.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        match i {
+            1 => out.push_str(&format!("{:.6}", pos[0])),
+            2 => out.push_str(&format!("{:.6}", pos[1])),
+            3 => out.push_str(&format!("{:.6}", pos[2])),
+            _ => out.push_str(t),
+        }
+    }
+    out
+}
+
 fn simplify_with_grid(doc: &SmdDoc, n: u32, mn: [f32; 3], mx: [f32; 3]) -> SmdDoc {
-    let mut clusters: HashMap<(u32, i32, i32, i32), usize> = HashMap::new();
-    let mut cluster_lines: Vec<String> = Vec::new();
+    // Geometric vertex clustering that keeps the mesh connected:
+    // every original vertex maps to one spatial cluster per material,
+    // shared by all triangles. Positions are the cluster average, while
+    // each triangle corner keeps its original UV, normal and weights so
+    // UV seams remain aligned without artificial extra seams/cracks.
     let mut material_ids: HashMap<&str, u32> = HashMap::new();
-    let mut seen: HashSet<[usize; 3]> = HashSet::new();
-    let mut out = Vec::new();
+    let mut acc: HashMap<(u32, i32, i32, i32), ([f32; 3], usize)> = HashMap::new();
     for tri in &doc.tris {
         let next_id = material_ids.len() as u32;
         let mat_id = *material_ids.entry(tri.material.as_str()).or_insert(next_id);
-        let mut ids = [0usize; 3];
         for k in 0..3 {
             let p = tri.pos[k];
             let key = (
@@ -154,32 +172,52 @@ fn simplify_with_grid(doc: &SmdDoc, n: u32, mn: [f32; 3], mx: [f32; 3]) -> SmdDo
                 grid_cell(p[1], mn[1], mx[1], n),
                 grid_cell(p[2], mn[2], mx[2], n),
             );
-            let id = match clusters.get(&key) {
-                Some(&id) => id,
-                None => {
-                    let id = cluster_lines.len();
-                    cluster_lines.push(tri.verts[k].clone());
-                    clusters.insert(key, id);
-                    id
-                }
-            };
-            ids[k] = id;
+            let e = acc.entry(key).or_insert(([0.0; 3], 0));
+            e.0[0] += p[0];
+            e.0[1] += p[1];
+            e.0[2] += p[2];
+            e.1 += 1;
         }
-        if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
+    }
+    let geo_pos: HashMap<(u32, i32, i32, i32), [f32; 3]> = acc
+        .into_iter()
+        .map(|(k, (s, c))| (k, [s[0] / c as f32, s[1] / c as f32, s[2] / c as f32]))
+        .collect();
+    let mut cluster_id: HashMap<(u32, i32, i32, i32), usize> = HashMap::new();
+    let mut seen: HashSet<[usize; 3]> = HashSet::new();
+    let mut out = Vec::new();
+    for tri in &doc.tris {
+        let mat_id = *material_ids.get(tri.material.as_str()).unwrap_or(&0);
+        let mut keys = [(0u32, 0i32, 0i32, 0i32); 3];
+        for k in 0..3 {
+            let p = tri.pos[k];
+            keys[k] = (
+                mat_id,
+                grid_cell(p[0], mn[0], mx[0], n),
+                grid_cell(p[1], mn[1], mx[1], n),
+                grid_cell(p[2], mn[2], mx[2], n),
+            );
+        }
+        if keys[0] == keys[1] || keys[1] == keys[2] || keys[0] == keys[2] {
             continue;
+        }
+        let mut ids = [0usize; 3];
+        for k in 0..3 {
+            let next = cluster_id.len();
+            ids[k] = *cluster_id.entry(keys[k]).or_insert(next);
         }
         let mut sorted = ids;
         sorted.sort_unstable();
         if !seen.insert(sorted) {
             continue;
         }
+        let verts = [0, 1, 2].map(|k| {
+            let avg = geo_pos.get(&keys[k]).copied().unwrap_or(tri.pos[k]);
+            replace_vertex_position(&tri.verts[k], avg)
+        });
         out.push(SmdTri {
             material: tri.material.clone(),
-            verts: [
-                cluster_lines[ids[0]].clone(),
-                cluster_lines[ids[1]].clone(),
-                cluster_lines[ids[2]].clone(),
-            ],
+            verts,
             pos: tri.pos,
         });
     }
@@ -544,7 +582,7 @@ pub fn generate_auto_lod_for_qc(
     }
     let levels = levels.clamp(1, 3);
     let distances: [f32; 3] = [14.0, 28.0, 50.0];
-    let ratios: [f32; 3] = [0.5, 0.25, 0.125];
+    let ratios: [f32; 3] = [0.68, 0.42, 0.26];
 
     struct ModelLods {
         token: String,
