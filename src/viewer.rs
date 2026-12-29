@@ -409,8 +409,117 @@ fn resolve_case_insensitive(root: &Path, rel: &str) -> Option<PathBuf> {
     }
 }
 
+fn vmt_tokens(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if c == '/' && line[line.len() - chars.clone().count()..].starts_with("//") {
+            break;
+        }
+        if c == '"' {
+            chars.next();
+            let mut cur = String::new();
+            while let Some(&n) = chars.peek() {
+                chars.next();
+                if n == '"' {
+                    break;
+                }
+                cur.push(n);
+            }
+            out.push(cur);
+        } else {
+            let mut cur = String::new();
+            while let Some(&n) = chars.peek() {
+                if n.is_whitespace() {
+                    break;
+                }
+                cur.push(n);
+                chars.next();
+            }
+            if !cur.is_empty() {
+                out.push(cur);
+            }
+        }
+    }
+    out
+}
+
+fn vmt_material_texture(text: &str) -> Option<String> {
+    // EyeRefract materials carry the visible iris in $Iris and the
+    // sclera/fallback in $basetexture; prefer $Iris when present.
+    let mut basetexture: Option<String> = None;
+    for line in text.lines() {
+        let toks = vmt_tokens(line.trim());
+        if toks.len() < 2 {
+            continue;
+        }
+        let key = toks[0].trim_matches('"').to_lowercase();
+        let val = toks[1].trim_matches('"').to_string();
+        if val.is_empty() {
+            continue;
+        }
+        if key == "$iris" {
+            return Some(val);
+        }
+        if key == "$basetexture" && basetexture.is_none() {
+            basetexture = Some(val);
+        }
+    }
+    basetexture
+}
+
+/// Score how well a candidate asset path fits the model location.
+/// Shared names like `eyeball_l.vmt` exist in many packs, so prefer
+/// paths sharing directory names with the model and bonus components
+/// that appear in the model file stem (`millie_pm` -> `millie`).
+fn asset_path_score(candidate: &Path, model_path: &Path) -> i32 {
+    let model_components: std::collections::HashSet<String> = model_path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    let stem = model_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let stem_tokens: std::collections::HashSet<String> = stem
+        .split(['_', '-', '.'])
+        .filter(|t| t.len() >= 3)
+        .map(|t| t.to_string())
+        .collect();
+    let mut score = 0i32;
+    for comp in candidate.components() {
+        let c = comp.as_os_str().to_string_lossy().to_lowercase();
+        if c.len() < 3 {
+            continue;
+        }
+        if model_components.contains(&c) {
+            score += 10;
+        }
+        if stem_tokens.contains(&c) {
+            score += 25;
+        }
+    }
+    score
+}
+
+fn best_asset(candidates: &[std::path::PathBuf], model_path: &Path) -> Option<std::path::PathBuf> {
+    let mut best: Option<(i32, std::path::PathBuf)> = None;
+    for c in candidates {
+        let score = asset_path_score(c, model_path);
+        match &best {
+            Some((s, _)) if *s >= score => {}
+            _ => best = Some((score, c.clone())),
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 /// Find and load VTF textures for the mesh materials by searching
-/// `materials/` trees above the SMD (and $CROWBARRS_TEXTURES).
+/// `materials/` trees above the SMD/MDL (and $CROWBARRS_TEXTURES).
 pub fn attach_textures(mesh: &mut SmdMesh, smd_path: &Path) {
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("CROWBARRS_TEXTURES") {
@@ -436,6 +545,49 @@ pub fn attach_textures(mesh: &mut SmdMesh, smd_path: &Path) {
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
         .collect();
+    let mut seen_roots: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+    // Walk each materials/ folder once and index by lowercase stem.
+    let mut vtf_index: std::collections::HashMap<String, Vec<std::path::PathBuf>> =
+        std::collections::HashMap::new();
+    let mut vmt_index: std::collections::HashMap<String, Vec<std::path::PathBuf>> =
+        std::collections::HashMap::new();
+    for root in &roots {
+        let mat_root = root.join("materials");
+        if !mat_root.is_dir() {
+            continue;
+        }
+        let canon = mat_root.canonicalize().unwrap_or_else(|_| mat_root.clone());
+        if !seen_roots.insert(canon) {
+            continue;
+        }
+        let mut stack = vec![mat_root];
+        let mut visited = 0usize;
+        while let Some(d) = stack.pop() {
+            if let Ok(entries) = std::fs::read_dir(&d) {
+                for e in entries.flatten() {
+                    visited += 1;
+                    if visited > 20000 {
+                        break;
+                    }
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if let Some(ext) = p.extension() {
+                        let fstem = p
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        if ext.eq_ignore_ascii_case("vtf") {
+                            vtf_index.entry(fstem).or_default().push(p);
+                        } else if ext.eq_ignore_ascii_case("vmt") {
+                            vmt_index.entry(fstem).or_default().push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
     for mat in wanted {
         let stem = mat
             .rsplit(['/', '\\'])
@@ -445,64 +597,50 @@ pub fn attach_textures(mesh: &mut SmdMesh, smd_path: &Path) {
             .map(|(a, _)| a)
             .unwrap_or(&mat)
             .to_lowercase();
-        let mut found: Option<std::path::PathBuf> = None;
-        let mut vmt_found: Option<std::path::PathBuf> = None;
-        'outer: for root in &roots {
-            let mat_root = root.join("materials");
-            if !mat_root.is_dir() {
-                continue;
-            }
-            let mut stack = vec![mat_root];
-            let mut visited = 0usize;
-            while let Some(d) = stack.pop() {
-                if let Ok(entries) = std::fs::read_dir(&d) {
-                    for e in entries.flatten() {
-                        visited += 1;
-                        if visited > 20000 {
+        let vtf_best = vtf_index
+            .get(&stem)
+            .and_then(|c| best_asset(c, smd_path))
+            .map(|p| (asset_path_score(&p, smd_path), p));
+        let vmt_best = vmt_index
+            .get(&stem)
+            .and_then(|c| best_asset(c, smd_path))
+            .map(|p| (asset_path_score(&p, smd_path), p));
+        let mut found: Option<PathBuf> = None;
+        // A matching VMT next to the model is more reliable than a bare
+        // VTF with the same name from an unrelated pack.
+        let prefer_vmt = match (&vtf_best, &vmt_best) {
+            (Some(_), Some((vs, _))) => vmt_best.as_ref().map(|(s, _)| s) >= Some(vs),
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if prefer_vmt {
+            if let Some(vmts) = vmt_index.get(&stem) {
+                let mut ordered = vmts.clone();
+                ordered.sort_by_key(|c| std::cmp::Reverse(asset_path_score(c, smd_path)));
+                for vmt in ordered {
+                    let Ok(text) = std::fs::read_to_string(&vmt) else {
+                        continue;
+                    };
+                    let Some(base) = vmt_material_texture(&text) else {
+                        continue;
+                    };
+                    let rel = format!("{}.vtf", base.replace('\\', "/"));
+                    for root in &roots {
+                        if let Some(cand) =
+                            resolve_case_insensitive(&root.join("materials"), &rel)
+                        {
+                            found = Some(cand);
                             break;
                         }
-                        let p = e.path();
-                        if p.is_dir() {
-                            stack.push(p);
-                        } else if let Some(ext) = p.extension() {
-                            let fstem = p
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().to_lowercase())
-                                .unwrap_or_default();
-                            if fstem == stem && ext.eq_ignore_ascii_case("vtf") {
-                                found = Some(p);
-                                break 'outer;
-                            }
-                            if fstem == stem && ext.eq_ignore_ascii_case("vmt") && vmt_found.is_none() {
-                                vmt_found = Some(p);
-                            }
-                        }
+                    }
+                    if found.is_some() {
+                        break;
                     }
                 }
             }
         }
         if found.is_none() {
-            if let Some(vmt) = &vmt_found {
-                if let Ok(text) = std::fs::read_to_string(vmt) {
-                    if let Some(pos) = text.to_lowercase().find("$basetexture") {
-                        let rest = &text[pos..];
-                        if let Some(q1) = rest.find('"') {
-                            if let Some(q2) = rest[q1 + 1..].find('"') {
-                                let base = &rest[q1 + 1..q1 + 1 + q2];
-                                for root in &roots {
-                                    let rel = format!("{}.vtf", base.replace('\\', "/"));
-                                    if let Some(cand) =
-                                        resolve_case_insensitive(&root.join("materials"), &rel)
-                                    {
-                                        found = Some(cand);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            found = vtf_best.map(|(_, p)| p);
         }
         if let Some(p) = found {
             if let Ok(tex) = crate::texture::load_vtf(&p) {
