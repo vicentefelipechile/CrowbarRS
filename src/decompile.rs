@@ -526,6 +526,9 @@ use std::path::{Path, PathBuf};
 pub struct DecompileResult {
     pub qc_path: PathBuf,
     pub smd_path: PathBuf,
+    /// Reference SMDs of the default bodygroup selection (model 0 of
+    /// every bodypart), in bodypart order.
+    pub default_smd_paths: Vec<PathBuf>,
     pub triangle_count: usize,
     pub vertex_count: usize,
     pub physics_faces: usize,
@@ -2687,9 +2690,19 @@ pub fn decompile_model_with_settings(
     }
 
     let _ = Reader::new(&[]); // keep reader linked for future binary passes
+    let mut default_smd_paths: Vec<PathBuf> = ref_files_by_bp
+        .iter()
+        .filter_map(|refs| refs.first())
+        .filter(|n| !n.is_empty())
+        .map(|n| out_dir.join(n))
+        .collect();
+    if default_smd_paths.is_empty() {
+        default_smd_paths.push(smd_path.clone());
+    }
     Ok(DecompileResult {
         qc_path,
         smd_path,
+        default_smd_paths,
         triangle_count: tri_count,
         vertex_count: vvd.vertices.len(),
         physics_faces: phy_faces,

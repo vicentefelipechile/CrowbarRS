@@ -45,6 +45,7 @@ fn target_is_folder(target: PathTarget) -> bool {
             | PathTarget::CompileOut
             | PathTarget::WsFolder
             | PathTarget::WsOutdir
+            | PathTarget::ViewGame
             | PathTarget::SetupGame
             | PathTarget::UpdateDownload
             | PathTarget::UpdateNew
@@ -1226,10 +1227,108 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            if let Some(clip) = &self.view_clip {
+            ui.separator();
+            path_field(
+                ui,
+                "GMod game folder (garrysmod)",
+                &mut self.view_game,
+                "Optional: auto-detected from the model path. Source of models/m_anm.mdl (loose or game VPK).",
+                PathTarget::ViewGame,
+            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("GMod playermodel animation")
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                );
+                egui::ComboBox::from_id_salt("view_gmod_activity")
+                    .selected_text(self.view_activity.clone())
+                    .show_ui(ui, |ui| {
+                        for a in [
+                            "walk",
+                            "run",
+                            "idle",
+                            "crouchwalk",
+                            "crouchidle",
+                            "swim",
+                            "jump",
+                        ] {
+                            ui.selectable_value(&mut self.view_activity, a.to_string(), a);
+                        }
+                    });
+                if ui
+                    .button(format!("{}  Load GMod animation", ph::PLAY))
+                    .clicked()
+                {
+                    let path = PathBuf::from(self.view_smd.trim());
+                    let ext = path
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    if ext != "mdl" {
+                        self.status =
+                            "GMod animation requires a compiled .mdl playermodel".to_string();
+                    } else {
+                        let gd = {
+                            let s = self.view_game.trim();
+                            if s.is_empty() {
+                                None
+                            } else {
+                                Some(PathBuf::from(s))
+                            }
+                        };
+                        match crate::playermodel::load_gmod_anim(
+                            &path,
+                            gd.as_deref(),
+                            &self.view_activity,
+                        ) {
+                            Ok(ga) => {
+                                self.view_anim_info = format!(
+                                    "GMod {} · sequence '{}' / '{}' · {}/{} bones matched · {:.0} fps · {} frames",
+                                    ga.activity,
+                                    ga.sequence,
+                                    ga.animation,
+                                    ga.matched_bones,
+                                    ga.target_bones,
+                                    ga.fps,
+                                    ga.clip.frames.len()
+                                );
+                                self.status = format!(
+                                    "Loaded GMod animation {} ({} frames) from {}",
+                                    ga.animation,
+                                    ga.clip.frames.len(),
+                                    ga.source
+                                );
+                                self.view_clip = Some(ga.clip);
+                                self.view_frame = 0.0;
+                                self.view_time = 0.0;
+                                self.view_playing = true;
+                            }
+                            Err(e) => {
+                                self.status =
+                                    format!("Error loading GMod animation: {:#}", e);
+                                self.view_anim_info.clear();
+                            }
+                        }
+                    }
+                }
+            });
+            if !self.view_anim_info.is_empty() {
+                muted(ui, &self.view_anim_info);
+            }
+            muted(
+                ui,
+                "Load a .mdl playermodel above, then Load GMod animation to preview the in-game walking pose.",
+            );
+            ui.add_space(6.0);
+            if let Some(clip) = self.view_clip.clone() {
+                let fps = if clip.fps > 0.0 { clip.fps } else { 30.0 };
                 let max_frame = (clip.frames.len().saturating_sub(1)) as f32;
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.view_playing, "Play animation (30 fps)");
+                    ui.checkbox(
+                        &mut self.view_playing,
+                        format!("Play animation ({:.0} fps)", fps),
+                    );
                     ui.add(
                         egui::Slider::new(&mut self.view_frame, 0.0..=max_frame)
                             .text("Frame"),
@@ -1238,10 +1337,110 @@ impl App {
                 });
                 if self.view_playing && clip.frames.len() > 1 {
                     self.view_time += ctx.input(|i| i.predicted_dt);
-                    let f = (self.view_time * 30.0) as usize % clip.frames.len();
+                    let f = (self.view_time * fps) as usize % clip.frames.len();
                     self.view_frame = f as f32;
                     ctx.request_repaint_after(Duration::from_millis(33));
                 }
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(format!("{}  Export PNG (frame)", ph::DOWNLOAD_SIMPLE))
+                        .clicked()
+                    {
+                        let stem = Path::new(self.view_smd.trim())
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("model")
+                            .to_string();
+                        let frame = self.view_frame.round().max(0.0) as usize;
+                        let default_name =
+                            format!("{}_{}_f{}.png", stem, self.view_activity, frame);
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("PNG image", &["png"])
+                            .set_file_name(&default_name)
+                            .save_file()
+                        {
+                            match self.view_mesh.clone() {
+                                None => {
+                                    self.status = "Load a model first".to_string();
+                                }
+                                Some(mut m) => {
+                                    let opts = crate::render::RenderOptions {
+                                        width: 768,
+                                        height: 768,
+                                        yaw: self.view_yaw,
+                                        pitch: self.view_pitch,
+                                        zoom: self.view_zoom,
+                                    };
+                                    match crate::viewer::export_clip_png(
+                                        &mut m, &clip, frame, opts, &path,
+                                    ) {
+                                        Ok(()) => {
+                                            self.status = format!(
+                                                "PNG exported: {} (frame {})",
+                                                path.display(),
+                                                frame
+                                            );
+                                        }
+                                        Err(e) => {
+                                            self.status =
+                                                format!("Error exporting PNG: {:#}", e);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ui
+                        .button(format!("{}  Export GIF (loop)", ph::DOWNLOAD_SIMPLE))
+                        .clicked()
+                    {
+                        let stem = Path::new(self.view_smd.trim())
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("model")
+                            .to_string();
+                        let default_name =
+                            format!("{}_{}.gif", stem, self.view_activity);
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Animated GIF", &["gif"])
+                            .set_file_name(&default_name)
+                            .save_file()
+                        {
+                            match self.view_mesh.clone() {
+                                None => {
+                                    self.status = "Load a model first".to_string();
+                                }
+                                Some(mut m) => {
+                                    let opts = crate::render::RenderOptions {
+                                        width: 512,
+                                        height: 512,
+                                        yaw: self.view_yaw,
+                                        pitch: self.view_pitch,
+                                        zoom: self.view_zoom,
+                                    };
+                                    let clip2 = clip.clone();
+                                    let path2 = path.clone();
+                                    self.run_async(ctx, "GIF export", move || {
+                                        match crate::viewer::export_clip_gif(
+                                            &mut m, &clip2, opts, &path2,
+                                        ) {
+                                            Ok((n, delay)) => Ok(format!(
+                                                "GIF exported: {} ({} frames, {} cs/frame, loop)",
+                                                path2.display(),
+                                                n,
+                                                delay
+                                            )),
+                                            Err(e) => Err(format!(
+                                                "Error exporting GIF: {:#}",
+                                                e
+                                            )),
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                });
             }
             if let Some(mut mesh) = self.view_mesh.clone() {
                 let draw_tris = match &self.view_clip {

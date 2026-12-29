@@ -209,9 +209,24 @@ enum Command {
         /// Optional animation SMD to pose the mesh
         #[arg(long)]
         anim: Option<PathBuf>,
-        /// Animation frame to render when --anim is used
+        /// Animation frame to render when --anim or --gmod-walk is used
         #[arg(long, default_value_t = 0)]
         frame: usize,
+        /// Pose the playermodel with GMod's walking animation from the
+        /// game's included player animation model (models/m_anm.mdl)
+        #[arg(long)]
+        gmod_walk: bool,
+        /// GMod game folder (garrysmod directory with gameinfo.txt or
+        /// garrysmod_dir.vpk); auto-detected from the model path when omitted
+        #[arg(long)]
+        game: Option<PathBuf>,
+        /// GMod playermodel activity when --gmod-walk is used:
+        /// walk, run, idle, crouchwalk, swim or jump
+        #[arg(long, default_value = "walk")]
+        activity: String,
+        /// Also write a looping GIF of the whole animation (walk cycle)
+        #[arg(long)]
+        gif: Option<PathBuf>,
         /// Extra root folder searched for materials/ (VTF/VMT)
         #[arg(long)]
         textures: Option<PathBuf>,
@@ -871,23 +886,55 @@ fn run() -> Result<()> {
             zoom,
             anim,
             frame,
+            gmod_walk,
+            game,
+            activity,
+            gif,
             textures,
         }) => {
             if let Some(root) = &textures {
                 std::env::set_var("CROWBARRS_TEXTURES", root);
             }
-            let mesh = viewer::load_preview_mesh(&input)?;
-            let tris = if let Some(anim_path) = &anim {
-                let clip = viewer::load_animation_smd(anim_path)?;
+            let mut mesh = viewer::load_preview_mesh(&input)?;
+            let mut gmod_anim: Option<crowbar_rs::playermodel::GmodAnim> = None;
+            let mut plain_clip: Option<viewer::AnimClip> = None;
+            if gmod_walk {
+                let ext = input
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if ext != "mdl" {
+                    anyhow::bail!("--gmod-walk requires an .mdl playermodel input");
+                }
+                let ga = crowbar_rs::playermodel::load_gmod_anim(
+                    &input,
+                    game.as_deref(),
+                    &activity,
+                )?;
+                gmod_anim = Some(ga);
+            } else if let Some(anim_path) = &anim {
+                plain_clip = Some(viewer::load_animation_smd(anim_path)?);
+            } else if gif.is_some() {
+                anyhow::bail!("--gif requires --gmod-walk or --anim");
+            }
+            let clip_ref: Option<&viewer::AnimClip> = if let Some(g) = gmod_anim.as_ref() {
+                Some(&g.clip)
+            } else {
+                plain_clip.as_ref()
+            };
+            let tris = if let Some(clip) = clip_ref {
                 if frame >= clip.frames.len() {
                     anyhow::bail!(
-                        "animation frame {} is out of range ({} frame(s) in {})",
+                        "animation frame {} is out of range ({} frame(s))",
                         frame,
-                        clip.frames.len(),
-                        anim_path.display()
+                        clip.frames.len()
                     );
                 }
-                viewer::skin_frame(&mesh, &clip, frame)
+                if let Some((c, r)) = viewer::clip_bounds(&mesh, clip) {
+                    mesh.center = c;
+                    mesh.radius = r;
+                }
+                viewer::skin_frame(&mesh, clip, frame)
             } else {
                 mesh.tris.clone()
             };
@@ -916,6 +963,21 @@ fn run() -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .collect();
             println!("preview: {}", input.display());
+            if let Some(g) = &gmod_anim {
+                println!(
+                    "  gmod animation: {} / sequence '{}' / '{}' ({:.0} fps, {} frames) from {}",
+                    g.activity,
+                    g.sequence,
+                    g.animation,
+                    g.fps,
+                    g.clip.frames.len(),
+                    g.source
+                );
+                println!(
+                    "  retargeted bones: {}/{} matched by name",
+                    g.matched_bones, g.target_bones
+                );
+            }
             println!(
                 "  {} triangles, {} bones, {} material(s), {} texture(s) loaded",
                 tris.len(),
@@ -929,6 +991,25 @@ fn run() -> Result<()> {
                 );
             }
             println!("  image: {} ({}x{})", out_path.display(), w, h);
+            if let Some(gif_path) = gif {
+                let clip = clip_ref.ok_or_else(|| {
+                    anyhow::anyhow!("--gif requires --gmod-walk or --anim")
+                })?;
+                let mut frames: Vec<Vec<u8>> = Vec::with_capacity(clip.frames.len());
+                for fi in 0..clip.frames.len() {
+                    let ftris = viewer::skin_frame(&mesh, clip, fi);
+                    frames.push(render::render_mesh(&mesh, &ftris, opts));
+                }
+                let fps = if clip.fps > 0.0 { clip.fps } else { 30.0 };
+                let delay_cs = ((100.0 / fps).round() as u16).max(1);
+                crowbar_rs::gif::save_gif(&gif_path, w, h, &frames, delay_cs)?;
+                println!(
+                    "  gif: {} ({} frames, {:.0} fps, loop)",
+                    gif_path.display(),
+                    frames.len(),
+                    fps
+                );
+            }
             Ok(())
         }
         Some(Command::Info {

@@ -24,6 +24,8 @@ pub type Mat3 = [[f32; 3]; 3]; // row-major
 pub struct AnimClip {
     /// per-frame bone local transforms (pos, euler degrees)
     pub frames: Vec<std::collections::HashMap<i32, ([f32; 3], [f32; 3])>>,
+    /// playback rate in frames per second (0 = unspecified, default 30)
+    pub fps: f32,
 }
 
 pub fn load_animation_smd(path: &Path) -> Result<AnimClip> {
@@ -73,7 +75,7 @@ pub fn load_animation_smd(path: &Path) -> Result<AnimClip> {
     if frames.is_empty() {
         bail!("no skeleton frames in animation SMD {}", path.display());
     }
-    Ok(AnimClip { frames })
+    Ok(AnimClip { frames, fps: 30.0 })
 }
 
 /// Linear-blend skinning of the bind mesh by one animation frame.
@@ -212,9 +214,82 @@ fn world_of(
     world
 }
 
+/// Set mesh bounds to the combined bounds of every frame in the clip so
+/// exported PNG/GIF frames share a stable camera framing.
+pub fn prepare_clip_bounds(mesh: &mut SmdMesh, clip: &AnimClip) {
+    if let Some((center, radius)) = clip_bounds(mesh, clip) {
+        mesh.center = center;
+        mesh.radius = radius;
+    }
+}
+
+/// Render one frame of an animation clip to a PNG using the software
+/// renderer (same output as the CLI `preview` command).
+pub fn export_clip_png(
+    mesh: &mut SmdMesh,
+    clip: &AnimClip,
+    frame: usize,
+    opts: crate::render::RenderOptions,
+    path: &Path,
+) -> Result<()> {
+    if frame >= clip.frames.len() {
+        bail!(
+            "animation frame {} is out of range ({} frame(s))",
+            frame,
+            clip.frames.len()
+        );
+    }
+    let w = opts.width.clamp(16, 8192);
+    let h = opts.height.clamp(16, 8192);
+    prepare_clip_bounds(mesh, clip);
+    let tris = skin_frame(mesh, clip, frame);
+    let ropts = crate::render::RenderOptions {
+        width: w,
+        height: h,
+        ..opts
+    };
+    let image = crate::render::render_mesh(mesh, &tris, ropts);
+    crate::render::save_png(path, w, h, &image)
+}
+
+/// Render the whole animation clip as a looping GIF.
+pub fn export_clip_gif(
+    mesh: &mut SmdMesh,
+    clip: &AnimClip,
+    opts: crate::render::RenderOptions,
+    path: &Path,
+) -> Result<(usize, u16)> {
+    if clip.frames.is_empty() {
+        bail!("animation clip has no frames");
+    }
+    let w = opts.width.clamp(16, 8192);
+    let h = opts.height.clamp(16, 8192);
+    prepare_clip_bounds(mesh, clip);
+    let ropts = crate::render::RenderOptions {
+        width: w,
+        height: h,
+        ..opts
+    };
+    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(clip.frames.len());
+    for fi in 0..clip.frames.len() {
+        let tris = skin_frame(mesh, clip, fi);
+        frames.push(crate::render::render_mesh(mesh, &tris, ropts));
+    }
+    let fps = if clip.fps > 0.0 { clip.fps } else { 30.0 };
+    let delay_cs = ((100.0 / fps).round() as u16).max(1);
+    crate::gif::save_gif(path, w, h, &frames, delay_cs)?;
+    Ok((frames.len(), delay_cs))
+}
+
 /// Load a reference-mesh SMD (nodes + skeleton time 0 + triangles)
 /// into world-space triangles for the 3D preview.
 pub fn load_reference_smd(path: &Path) -> Result<SmdMesh> {
+    let mut mesh = parse_reference_smd(path, false)?;
+    attach_textures(&mut mesh, path);
+    Ok(mesh)
+}
+
+fn parse_reference_smd(path: &Path, allow_empty: bool) -> Result<SmdMesh> {
     let text = std::fs::read_to_string(path)?;
     let mut parents: HashMap<i32, i32> = HashMap::new();
     let mut local: HashMap<i32, ([f32; 3], [f32; 3])> = HashMap::new();
@@ -321,7 +396,7 @@ pub fn load_reference_smd(path: &Path) -> Result<SmdMesh> {
             _ => {}
         }
     }
-    if raw_tris.is_empty() {
+    if raw_tris.is_empty() && !allow_empty {
         bail!("no triangles found in SMD {}", path.display());
     }
     // SMD triangle positions are already in model space (the bone
@@ -339,16 +414,6 @@ pub fn load_reference_smd(path: &Path) -> Result<SmdMesh> {
     for id in &all_ids {
         world_of(*id, &parents, &local, &mut bw_cache, 0);
     }
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    for tri in &tris {
-        for p in tri {
-            for c in 0..3 {
-                min[c] = min[c].min(p[c]);
-                max[c] = max[c].max(p[c]);
-            }
-        }
-    }
     let mut mesh = SmdMesh {
         normals: tri_normals,
         uv: tri_uv,
@@ -358,23 +423,105 @@ pub fn load_reference_smd(path: &Path) -> Result<SmdMesh> {
         bind_local: local.clone(),
         bind_world: bw_cache,
         textures: std::collections::HashMap::new(),
-        center: [
-            (min[0] + max[0]) / 2.0,
-            (min[1] + max[1]) / 2.0,
-            (min[2] + max[2]) / 2.0,
-        ],
-        radius: [
-            (max[0] - min[0]) / 2.0,
-            (max[1] - min[1]) / 2.0,
-            (max[2] - min[2]) / 2.0,
-        ]
-        .into_iter()
-        .fold(0.0f32, f32::max)
-        .max(0.001),
+        center: [0.0; 3],
+        radius: 0.001,
         tris,
     };
-    attach_textures(&mut mesh, path);
+    recompute_mesh_bounds(&mut mesh);
     Ok(mesh)
+}
+
+fn recompute_mesh_bounds(mesh: &mut SmdMesh) {
+    if mesh.tris.is_empty() {
+        mesh.center = [0.0; 3];
+        mesh.radius = 0.001;
+        return;
+    }
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for tri in &mesh.tris {
+        for p in tri {
+            for c in 0..3 {
+                min[c] = min[c].min(p[c]);
+                max[c] = max[c].max(p[c]);
+            }
+        }
+    }
+    mesh.center = [
+        (min[0] + max[0]) / 2.0,
+        (min[1] + max[1]) / 2.0,
+        (min[2] + max[2]) / 2.0,
+    ];
+    mesh.radius = [
+        (max[0] - min[0]) / 2.0,
+        (max[1] - min[1]) / 2.0,
+        (max[2] - min[2]) / 2.0,
+    ]
+    .into_iter()
+    .fold(0.0f32, f32::max)
+    .max(0.001);
+}
+
+fn merge_mesh_part(dst: &mut Option<SmdMesh>, part: SmdMesh) {
+    match dst {
+        None => *dst = Some(part),
+        Some(m) => {
+            if m.parents.is_empty() {
+                m.parents = part.parents;
+            }
+            if m.bind_local.is_empty() {
+                m.bind_local = part.bind_local;
+            }
+            if m.bind_world.is_empty() {
+                m.bind_world = part.bind_world;
+            }
+            m.tris.extend(part.tris);
+            m.normals.extend(part.normals);
+            m.uv.extend(part.uv);
+            m.weights.extend(part.weights);
+            m.materials.extend(part.materials);
+        }
+    }
+}
+
+/// Combined world-space bounds of a mesh posed by every frame of a clip.
+/// Used to keep the camera framing stable across a walk cycle.
+pub fn clip_bounds(mesh: &SmdMesh, clip: &AnimClip) -> Option<([f32; 3], f32)> {
+    if clip.frames.is_empty() {
+        return None;
+    }
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for fi in 0..clip.frames.len() {
+        let tris = skin_frame(mesh, clip, fi);
+        for tri in &tris {
+            for p in tri {
+                any = true;
+                for c in 0..3 {
+                    min[c] = min[c].min(p[c]);
+                    max[c] = max[c].max(p[c]);
+                }
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    let center = [
+        (min[0] + max[0]) / 2.0,
+        (min[1] + max[1]) / 2.0,
+        (min[2] + max[2]) / 2.0,
+    ];
+    let radius = [
+        (max[0] - min[0]) / 2.0,
+        (max[1] - min[1]) / 2.0,
+        (max[2] - min[2]) / 2.0,
+    ]
+    .into_iter()
+    .fold(0.0f32, f32::max)
+    .max(0.001);
+    Some((center, radius))
 }
 
 /// Resolve a relative path below `root` matching each component
@@ -693,7 +840,18 @@ pub fn load_preview_mesh(input: &Path) -> Result<SmdMesh> {
             ds.folder_for_each_model = false;
             ds.prefix_file_names_with_model_name = true;
             let res = crate::decompile::decompile_model_with_settings(input, &tmp, &ds)?;
-            let mut mesh = load_reference_smd(&res.smd_path)?;
+            // Default bodygroup selection: model 0 of every bodypart.
+            let mut combined: Option<SmdMesh> = None;
+            for p in &res.default_smd_paths {
+                if let Ok(part) = parse_reference_smd(p, true) {
+                    merge_mesh_part(&mut combined, part);
+                }
+            }
+            let mut mesh = match combined {
+                Some(m) if !m.tris.is_empty() => m,
+                _ => parse_reference_smd(&res.smd_path, false)?,
+            };
+            recompute_mesh_bounds(&mut mesh);
             attach_textures(&mut mesh, input);
             Ok(mesh)
         }

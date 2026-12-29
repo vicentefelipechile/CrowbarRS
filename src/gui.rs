@@ -51,6 +51,7 @@ enum PathTarget {
     PatchMdl,
     ViewSmd,
     ViewAnim,
+    ViewGame,
     SetupGame,
     UpdateDownload,
     UpdateNew,
@@ -142,6 +143,9 @@ struct App {
     view_frame: f32,
     view_time: f32,
     view_textures: std::collections::HashMap<String, egui::TextureHandle>,
+    view_game: String,
+    view_activity: String,
+    view_anim_info: String,
 }
 
 impl Default for App {
@@ -238,6 +242,9 @@ impl Default for App {
             view_frame: 0.0,
             view_time: 0.0,
             view_textures: std::collections::HashMap::new(),
+            view_game: std::env::var("CROWBARRS_GMOD_DIR").unwrap_or_default(),
+            view_activity: "walk".to_string(),
+            view_anim_info: String::new(),
         };
         if let Ok(p) = std::env::var("CROWBARRS_VIEW_SMD") {
             if !p.is_empty() {

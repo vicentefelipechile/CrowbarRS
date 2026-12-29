@@ -846,9 +846,11 @@ pub fn decompile_with_settings(
         .and_then(|v| v.first())
         .map(|f| out_dir.join(f))
         .unwrap_or_else(|| out_dir.join(format!("{}_reference.smd", stem)));
+    let default_smd_paths = vec![smd_path.clone()];
     Ok(DecompileResult {
         qc_path,
         smd_path,
+        default_smd_paths,
         triangle_count: tri_total,
         vertex_count: mdl
             .goldsrc_models

@@ -186,7 +186,10 @@ pub fn decode_bone_anims(
             break;
         }
         let next = (rec_start as i32 + next_off as i32) as usize;
-        if next <= r.pos || next >= data.len() {
+        // Match SourceMdlFile49.ReadMdlAnimation: a next offset pointing
+        // exactly at the current position is still followed (only a
+        // strictly backwards pointer aborts the chain).
+        if next < r.pos || next >= data.len() {
             break;
         }
         r.seek(next);

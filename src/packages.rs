@@ -321,6 +321,89 @@ pub fn vpk_unpack(vpk_path: &Path, out_dir: &Path) -> Result<usize> {
     vpk_unpack_opts(vpk_path, out_dir, &UnpackOptions::default())
 }
 
+/// Read one file from a Valve VPK (or FPX) directory file without
+/// unpacking the whole archive. `rel_path` is e.g. "models/m_anm.mdl".
+pub fn vpk_extract_entry(vpk_path: &Path, rel_path: &str) -> Result<Option<Vec<u8>>> {
+    let data = std::fs::read(vpk_path)?;
+    if data.len() < 12 {
+        bail!("file too small");
+    }
+    let sig = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    if sig != VPK_ID && sig != FPX_ID {
+        return Ok(None);
+    }
+    let mut r = Reader::new(&data);
+    let _sig = r.u32()?;
+    let version = r.u32()?;
+    let dir_len = r.u32()? as usize;
+    if version == 196610 {
+        return Ok(None);
+    }
+    if version == 2 {
+        let _ = r.u32()?;
+        let _ = r.u32()?;
+        let _ = r.u32()?;
+        let _ = r.u32()?;
+    }
+    let data_base = r.pos + dir_len;
+    let wanted = rel_path
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_lowercase();
+    loop {
+        let ext = r.cstr();
+        if ext.is_empty() {
+            break;
+        }
+        loop {
+            let path = r.cstr();
+            if path.is_empty() {
+                break;
+            }
+            loop {
+                let name = r.cstr();
+                if name.is_empty() {
+                    break;
+                }
+                let _crc = r.u32()?;
+                let preload_count = r.u16()? as usize;
+                let archive_index = r.u16()?;
+                let offset = r.u32()?;
+                let length = r.u32()?;
+                let _term = r.u16()?;
+                let preload = r.bytes(preload_count)?.to_vec();
+                let rel = if path == " " {
+                    format!("{}.{}", name, ext)
+                } else {
+                    format!("{}/{}.{}", path, name, ext)
+                };
+                if rel.to_lowercase() == wanted {
+                    let mut content = preload;
+                    if length > 0 {
+                        let owned: Vec<u8> = if archive_index == 0x7FFF {
+                            let start = data_base + offset as usize;
+                            data.get(start..start + length as usize)
+                                .unwrap_or(&[])
+                                .to_vec()
+                        } else {
+                            let sib = sibling_archive_path(vpk_path, archive_index);
+                            let sib_data = std::fs::read(&sib).unwrap_or_default();
+                            let start = offset as usize;
+                            sib_data
+                                .get(start..start + length as usize)
+                                .unwrap_or(&[])
+                                .to_vec()
+                        };
+                        content.extend_from_slice(&owned);
+                    }
+                    return Ok(Some(content));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn vpk_unpack_opts(
     vpk_path: &Path,
     out_dir: &Path,
