@@ -951,6 +951,9 @@ pub fn decompile_model_with_settings(
     let mut shadow_pairs: Vec<(String, String)> = Vec::new();
     let mut smd_path = out_dir.join(format!("{}reference.smd", file_prefix));
     let bp_total = mdl.body_parts.len().max(all_models.len());
+    // Crowbar++ SourceModel49 accumulates vertex counts across ALL bodyparts
+    // and models (not per bodypart). VVD vertices are ordered globally.
+    let mut global_model_vertex_start: i32 = 0;
     for bi in 0..bp_total {
         let mdl_bp = mdl.body_parts.get(bi);
         let slots = mdl_bp.map(|b| b.models.len()).unwrap_or(0).max(
@@ -960,7 +963,6 @@ pub fn decompile_model_with_settings(
                 .unwrap_or(0),
         );
         let mut refs = Vec::new();
-        let mut bp_vertex_start: i32 = 0;
         for mi in 0..slots.max(1) {
             let vtx_model = all_models.get(bi).and_then(|m| m.get(mi));
             let lod_count = vtx_model.map(|m| m.lods.len()).unwrap_or(1).max(1);
@@ -987,7 +989,7 @@ pub fn decompile_model_with_settings(
                             .iter()
                             .enumerate()
                             .map(|(mei, mesh)| {
-                                let off = bp_vertex_start
+                                let off = global_model_vertex_start
                                     + mesh_starts.get(mei).copied().unwrap_or(0);
                                 crate::vtx::MeshTris {
                                     tris: mesh
@@ -1094,7 +1096,7 @@ pub fn decompile_model_with_settings(
             }
             refs.push(ref_name);
             if let Some(m) = mdl_bp.and_then(|b| b.models.get(mi)) {
-                bp_vertex_start += m.vertex_count;
+                global_model_vertex_start += m.vertex_count;
             }
         }
         ref_files_by_bp.push(refs);
