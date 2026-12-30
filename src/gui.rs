@@ -185,11 +185,16 @@ struct App {
     view_playing: bool,
     view_frame: f32,
     view_time: f32,
-    view_textures: std::collections::HashMap<String, egui::TextureHandle>,
     view_game: String,
     view_activity: String,
     view_jigglebones: bool,
     view_anim_info: String,
+    view_anim_loaded: String,
+    view_gmod_loaded: bool,
+    view_tex: Option<egui::TextureHandle>,
+    view_render_key: Option<(u32, u32, u32, u32, u32, u32, u64, u64)>,
+    view_mesh_ver: u64,
+    view_clip_ver: u64,
     icon_tex: Option<egui::TextureHandle>,
 }
 
@@ -286,11 +291,16 @@ impl Default for App {
             view_playing: false,
             view_frame: 0.0,
             view_time: 0.0,
-            view_textures: std::collections::HashMap::new(),
             view_game: std::env::var("CROWBARRS_GMOD_DIR").unwrap_or_default(),
             view_activity: "walk".to_string(),
             view_jigglebones: true,
             view_anim_info: String::new(),
+            view_anim_loaded: String::new(),
+            view_gmod_loaded: false,
+            view_tex: None,
+            view_render_key: None,
+            view_mesh_ver: 0,
+            view_clip_ver: 0,
             icon_tex: None,
         };
         if let Ok(p) = std::env::var("CROWBARRS_VIEW_SMD") {
@@ -549,6 +559,99 @@ impl App {
             }
         }
     }
+    fn load_smd_animation_path(&mut self, path: &str) {
+        match crate::viewer::load_animation_smd(&PathBuf::from(path)) {
+            Ok(c) => {
+                let msg = format!(
+                    "Loaded animation {} ({} frames)",
+                    path,
+                    c.frames.len()
+                );
+                self.view_clip = Some(c);
+                self.view_clip_ver += 1;
+                self.view_frame = 0.0;
+                self.view_time = 0.0;
+                self.view_playing = true;
+                self.view_gmod_loaded = false;
+                self.view_anim_info.clear();
+                self.finish_status(msg);
+            }
+            Err(e) => {
+                self.view_clip = None;
+                self.view_clip_ver += 1;
+                self.view_gmod_loaded = false;
+                self.finish_status(format!("Error loading anim: {:#}", e));
+            }
+        }
+    }
+
+    fn auto_load_gmod_animation(&mut self) {
+        let path = PathBuf::from(self.view_smd.trim());
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if ext != "mdl" {
+            self.finish_status(
+                "Error: GMod animation requires a compiled .mdl playermodel".to_string(),
+            );
+            return;
+        }
+        let gd = {
+            let s = self.view_game.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(s))
+            }
+        };
+        match crate::playermodel::load_gmod_anim(
+            &path,
+            gd.as_deref(),
+            &self.view_activity,
+            self.view_mesh.as_ref(),
+            self.view_jigglebones,
+        ) {
+            Ok(ga) => {
+                self.view_anim_info = format!(
+                    "GMod {} · sequence '{}' / '{}' · {}/{} bones matched · {:.0} fps · {} frames · jigglebones: {}",
+                    ga.activity,
+                    ga.sequence,
+                    ga.animation,
+                    ga.matched_bones,
+                    ga.target_bones,
+                    ga.fps,
+                    ga.clip.frames.len(),
+                    if self.view_jigglebones {
+                        format!("{} simulados", ga.jiggle_bones)
+                    } else {
+                        "desactivados".to_string()
+                    }
+                );
+                let msg = format!(
+                    "Loaded GMod animation {} ({} frames) from {}",
+                    ga.animation,
+                    ga.clip.frames.len(),
+                    ga.source
+                );
+                self.view_clip = Some(ga.clip);
+                self.view_clip_ver += 1;
+                self.view_frame = 0.0;
+                self.view_time = 0.0;
+                self.view_playing = true;
+                self.view_gmod_loaded = true;
+                self.finish_status(msg);
+            }
+            Err(e) => {
+                self.view_clip = None;
+                self.view_clip_ver += 1;
+                self.view_gmod_loaded = false;
+                self.view_anim_info.clear();
+                self.finish_status(format!("Error loading GMod animation: {:#}", e));
+            }
+        }
+    }
+
     fn run_unpack(&mut self, ctx: &egui::Context) {
         if self.pending.is_some() {
             return;
@@ -1222,218 +1325,6 @@ fn opt_path(s: &str) -> Option<PathBuf> {
     }
 }
 
-fn draw_mesh_view(
-    ui: &mut egui::Ui,
-    tris: &[[[f32; 3]; 3]],
-    mesh: &crate::viewer::SmdMesh,
-    tex_handles: &std::collections::HashMap<String, egui::TextureHandle>,
-    yaw: &mut f32,
-    pitch: &mut f32,
-    zoom: &mut f32,
-) {
-    let height = 380.0;
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::drag());
-    if resp.dragged() {
-        let d = resp.drag_delta();
-        *yaw += d.x * 0.01;
-        *pitch = (*pitch + d.y * 0.01).clamp(-1.45, 1.45);
-    }
-    if resp.hovered() {
-        let dy = ui.input(|i| i.smooth_scroll_delta.y);
-        if dy != 0.0 {
-            *zoom = (*zoom * (1.0 + dy * 0.001)).clamp(0.2, 8.0);
-        }
-    }
-    let yaw = *yaw;
-    let pitch = *pitch;
-    let zoom = *zoom;
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(6, 9, 14));
-    painter.rect_stroke(
-        rect,
-        6.0,
-        egui::Stroke::new(1.0_f32, BORDER_HI),
-    );
-    let (sy, cy) = yaw.sin_cos();
-    let (sp, cp) = pitch.sin_cos();
-    let radius = mesh.radius.max(0.001);
-    // Same Source Z-up -> Y-up conversion as the software renderer
-    // (render.rs), otherwise models lie on their back/side.
-    let rotate_dir = |p: [f32; 3]| -> [f32; 3] {
-        let rel = [p[0], p[2], p[1]];
-        let x1 = rel[0] * cy + rel[2] * sy;
-        let z1 = -rel[0] * sy + rel[2] * cy;
-        let y2 = rel[1] * cp - z1 * sp;
-        let z2 = rel[1] * sp + z1 * cp;
-        [x1, y2, z2]
-    };
-    let rotate_point = |p: [f32; 3]| -> [f32; 3] {
-        rotate_dir([
-            p[0] - mesh.center[0],
-            p[1] - mesh.center[1],
-            p[2] - mesh.center[2],
-        ])
-    };
-    let cam_dist = radius * 4.5;
-    let fit = (rect.height().min(rect.width()) * 0.5) / (radius * 1.32)
-        * zoom.clamp(0.05, 32.0);
-    let focal = fit * cam_dist;
-    let key_light = {
-        let l = [-0.38f32, 0.62, 0.72];
-        let n = (l[0] * l[0] + l[1] * l[1] + l[2] * l[2]).sqrt();
-        [l[0] / n, l[1] / n, l[2] / n]
-    };
-    let fill_light = {
-        let l = [0.62f32, 0.18, 0.55];
-        let n = (l[0] * l[0] + l[1] * l[1] + l[2] * l[2]).sqrt();
-        [l[0] / n, l[1] / n, l[2] / n]
-    };
-    struct PTri {
-        mat: usize,
-        pts: [egui::Pos2; 3],
-        uv: [[f32; 2]; 3],
-        col: [egui::Color32; 3],
-    }
-    let bucket_count = 32usize;
-    let mut buckets: Vec<Vec<PTri>> = (0..bucket_count).map(|_| Vec::new()).collect();
-    for (ti, tri) in tris.iter().enumerate() {
-        let r: [[f32; 3]; 3] = [
-            rotate_point(tri[0]),
-            rotate_point(tri[1]),
-            rotate_point(tri[2]),
-        ];
-        let mut pts = [egui::Pos2::ZERO; 3];
-        let mut zs = [0.0f32; 3];
-        let mut invw = [0.0f32; 3];
-        let mut near = false;
-        for (i, p) in r.iter().enumerate() {
-            let wcam = cam_dist - p[2];
-            if wcam <= radius * 0.05 {
-                near = true;
-                break;
-            }
-            invw[i] = 1.0 / wcam;
-            zs[i] = p[2];
-            pts[i] = egui::pos2(
-                rect.center().x + p[0] * focal * invw[i],
-                rect.center().y - p[1] * focal * invw[i],
-            );
-        }
-        if near {
-            continue;
-        }
-        let area = (pts[1].x - pts[0].x) * (pts[2].y - pts[0].y)
-            - (pts[1].y - pts[0].y) * (pts[2].x - pts[0].x);
-        // Source models are single-sided; cull backfaces like the CLI renderer.
-        if area < 0.0 {
-            continue;
-        }
-        let depth = (zs[0] + zs[1] + zs[2]) / 3.0;
-        let rotated_normals: Option<[[f32; 3]; 3]> = mesh
-            .normals
-            .get(ti)
-            .map(|n| [rotate_dir(n[0]), rotate_dir(n[1]), rotate_dir(n[2])]);
-        let face_n = {
-            let u = [
-                r[1][0] - r[0][0],
-                r[1][1] - r[0][1],
-                r[1][2] - r[0][2],
-            ];
-            let v = [
-                r[2][0] - r[0][0],
-                r[2][1] - r[0][1],
-                r[2][2] - r[0][2],
-            ];
-            let c = [
-                u[1] * v[2] - u[2] * v[1],
-                u[2] * v[0] - u[0] * v[2],
-                u[0] * v[1] - u[1] * v[0],
-            ];
-            let n = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt().max(1e-8);
-            [c[0] / n, c[1] / n, c[2] / n]
-        };
-        let mut cols = [egui::Color32::WHITE; 3];
-        for i in 0..3 {
-            let mut n = rotated_normals
-                .map(|nn| nn[i])
-                .unwrap_or(face_n);
-            let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            if nl > 1e-8 {
-                n = [n[0] / nl, n[1] / nl, n[2] / nl];
-            } else {
-                n = face_n;
-            }
-            if n[2] < 0.0 {
-                n = [-n[0], -n[1], -n[2]];
-            }
-            let hemi = 0.5 + 0.5 * n[1];
-            let key = (n[0] * key_light[0] + n[1] * key_light[1] + n[2] * key_light[2]).max(0.0);
-            let fill = (n[0] * fill_light[0] + n[1] * fill_light[1] + n[2] * fill_light[2]).max(0.0);
-            let light = (0.46 + 0.16 * hemi + 0.68 * key + 0.30 * fill).clamp(0.42, 1.25);
-            let v = (light * 255.0).min(255.0) as u8;
-            cols[i] = egui::Color32::from_rgb(v, v, v);
-        }
-        let uv = mesh.uv.get(ti).copied().unwrap_or([[0.0; 2]; 3]);
-        let mat = if ti < mesh.materials.len() { ti } else { 0 };
-        let b = (((depth + radius) / (2.0 * radius)) * (bucket_count as f32 - 1.0))
-            .clamp(0.0, bucket_count as f32 - 1.0) as usize;
-        let _ = area;
-        buckets[b].push(PTri {
-            mat,
-            pts,
-            uv,
-            col: cols,
-        });
-    }
-    // Draw far-to-near (painter's algorithm) in depth buckets grouped by
-    // material, so front faces overwrite back faces and textures show cleanly.
-    let mat_count = mesh.materials.len().max(1);
-    let mut mat_tex_ids: Vec<egui::TextureId> = Vec::with_capacity(mat_count);
-    for mi in 0..mat_count {
-        let mat_name = mesh
-            .materials
-            .get(mi)
-            .cloned()
-            .unwrap_or_else(|| "default".to_string());
-        let id = tex_handles
-            .get(&mat_name)
-            .or_else(|| tex_handles.get(""))
-            .map(|h| h.id())
-            .unwrap_or_default();
-        mat_tex_ids.push(id);
-    }
-    for bucket in buckets {
-        if bucket.is_empty() {
-            continue;
-        }
-        let mut by_mat: std::collections::BTreeMap<usize, (Vec<egui::epaint::Vertex>, Vec<u32>)> =
-            std::collections::BTreeMap::new();
-        for t in bucket {
-            let mi = if t.mat < mat_count { t.mat } else { 0 };
-            let entry = by_mat.entry(mi).or_default();
-            let base = entry.0.len() as u32;
-            for k in 0..3 {
-                entry.0.push(egui::epaint::Vertex {
-                    pos: t.pts[k],
-                    // Source UVs need the same V flip as render.rs.
-                    uv: egui::pos2(t.uv[k][0], 1.0 - t.uv[k][1]),
-                    color: t.col[k],
-                });
-            }
-            entry.1.extend([base, base + 1, base + 2]);
-        }
-        for (mi, (vertices, indices)) in by_mat {
-            painter.add(egui::Shape::Mesh(egui::epaint::Mesh {
-                indices,
-                vertices,
-                texture_id: mat_tex_ids.get(mi).copied().unwrap_or_default(),
-            }));
-        }
-    }
-    let _ = resp;
-}
-
 fn decode_icon_rgba() -> (Vec<u8>, u32, u32) {
     let bytes: &[u8] = include_bytes!("../assets/icon.png");
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -1577,12 +1468,11 @@ impl App {
                         mesh.tris.len(),
                         mesh.radius
                     );
-                    self.view_textures.clear();
+                    self.view_mesh_ver += 1;
                     self.view_mesh = Some(mesh);
                     self.finish_status(msg);
                 }
                 Err(e) => {
-                    self.view_textures.clear();
                     self.view_mesh = None;
                     self.log_error(format!("Error loading model: {:#}", e));
                 }
