@@ -1418,6 +1418,41 @@ pub fn detach_terminal_if_needed() {
 #[cfg(not(unix))]
 pub fn detach_terminal_if_needed() {}
 
+/// Windows GUI mode keeps the console subsystem so CLI commands
+/// (`--help`, `decompile`, ...) work normally. When the GUI is started by
+/// double-clicking the executable, Windows gives it a private console window;
+/// hide that window only when no other process (cmd/PowerShell) shares it.
+#[cfg(windows)]
+pub fn hide_owned_console() {
+    type Hwnd = *mut core::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleWindow() -> Hwnd;
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: Hwnd, cmd_show: i32) -> i32;
+    }
+    const SW_HIDE: i32 = 0;
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if hwnd.is_null() {
+            return;
+        }
+        let mut pids = [0u32; 2];
+        let count = GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32);
+        if count <= 1 {
+            ShowWindow(hwnd, SW_HIDE);
+            FreeConsole();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hide_owned_console() {}
+
 pub fn launch() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
