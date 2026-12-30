@@ -4,7 +4,15 @@
 fn muted(ui: &mut egui::Ui, text: &str) {
     ui.label(
         egui::RichText::new(text)
-            .size(11.5)
+            .font(f_reg(11.3))
+            .color(TEXT_MUTED),
+    );
+}
+
+fn field_label(ui: &mut egui::Ui, label: &str) {
+    ui.label(
+        egui::RichText::new(label)
+            .font(f_med(11.2))
             .color(TEXT_MUTED),
     );
 }
@@ -13,24 +21,24 @@ fn card(ui: &mut egui::Ui, icon: &str, title: &str, add: impl FnOnce(&mut egui::
     egui::Frame::none()
         .fill(BG_CARD)
         .stroke(egui::Stroke::new(1.0_f32, BORDER))
-        .rounding(egui::Rounding::same(8.0))
-        .inner_margin(egui::Margin::same(12.0))
+        .rounding(egui::Rounding::same(10.0))
+        .inner_margin(egui::Margin::same(14.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(icon)
-                        .size(16.0)
+                        .font(egui::FontId::new(15.5, egui::FontFamily::Name("icons".into())))
                         .color(ACCENT),
                 );
+                ui.add_space(2.0);
                 ui.label(
                     egui::RichText::new(title)
-                        .size(15.0)
-                        .strong()
+                        .font(f_semi(14.0))
                         .color(TEXT_MAIN),
                 );
             });
-            ui.add_space(4.0);
+            ui.add_space(10.0);
             add(ui);
         });
     ui.add_space(10.0);
@@ -116,27 +124,20 @@ fn path_field(
     hint: &str,
     target: PathTarget,
 ) {
-    ui.label(
-        egui::RichText::new(label)
-            .size(12.5)
-            .color(TEXT_MUTED),
-    );
+    field_label(ui, label);
     ui.horizontal(|ui| {
-        let btn_w = 108.0_f32;
-        let edit_w = (ui.available_width() - btn_w - 6.0).max(100.0);
-        ui.add_sized(
-            [edit_w, 27.0],
-            egui::TextEdit::singleline(value)
-                .hint_text("Enter path or use Browse…")
-                .margin(egui::vec2(8.0, 5.0)),
+        let btn_w = 116.0_f32;
+        let edit_w = (ui.available_width() - btn_w - 8.0).max(100.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(edit_w, 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(edit_w);
+                ui.set_max_width(edit_w);
+                rs_singleline_styled(ui, value, "Enter path or use Browse…", edit_w);
+            },
         );
-        if ui
-            .add_sized(
-                [btn_w, 27.0],
-                egui::Button::new(format!("{}  Browse…", ph::FOLDER_OPEN)),
-            )
-            .clicked()
-        {
+        if rs_button_sized(ui, format!("{}  Browse…", ph::FOLDER_OPEN), btn_w, 30.0).clicked() {
             if let Some(picked) = pick_dialog(target, value) {
                 let p = if target_is_folder(target) && picked.is_file() {
                     picked
@@ -153,18 +154,14 @@ fn path_field(
     if !hint.is_empty() {
         muted(ui, hint);
     }
-    ui.add_space(5.0);
+    ui.add_space(6.0);
 }
 
 fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
-    ui.label(egui::RichText::new(label).size(12.5).color(TEXT_MUTED));
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .hint_text(hint)
-            .desired_width(f32::INFINITY)
-            .margin(egui::vec2(8.0, 6.0)),
-    );
-    ui.add_space(5.0);
+    field_label(ui, label);
+    let w = ui.available_width();
+    rs_singleline_styled(ui, value, hint, w);
+    ui.add_space(6.0);
 }
 
 fn combo_field(
@@ -175,143 +172,184 @@ fn combo_field(
     options: &[(&str, &str)],
     hint: &str,
 ) {
-    ui.label(
-        egui::RichText::new(label)
-            .size(12.5)
-            .color(TEXT_MUTED),
-    );
-    let display = options
-        .iter()
-        .find(|(v, _)| v.eq_ignore_ascii_case(value.trim()))
-        .map(|(_, d)| (*d).to_string())
-        .unwrap_or_else(|| value.clone());
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(display)
-        .width(ui.available_width().min(380.0))
-        .show_ui(ui, |ui| {
-            for (v, d) in options {
-                if ui
-                    .selectable_label(value.eq_ignore_ascii_case(v), *d)
-                    .clicked()
-                {
-                    *value = (*v).to_string();
-                }
-            }
-        });
+    field_label(ui, label);
+    let w = ui.available_width().clamp(160.0, 420.0);
+    rs_combo(ui, id, value, options, w);
     if !hint.is_empty() {
         muted(ui, hint);
     }
-    ui.add_space(5.0);
+    ui.add_space(6.0);
 }
 
 fn primary_action(ui: &mut egui::Ui, icon: &str, label: &str, enabled: bool) -> bool {
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(
-            egui::RichText::new(format!("{}  {}", icon, label))
-                .size(14.0)
-                .strong()
-                .color(egui::Color32::WHITE),
-        )
-        .fill(if enabled { ACCENT } else { ACCENT_DARK })
-        .stroke(egui::Stroke::new(1.0_f32, ACCENT))
-        .rounding(6.0)
-        .min_size(egui::vec2(200.0, 34.0)),
-    )
-    .clicked()
+    rs_primary_text(ui, &format!("{}  {}", icon, label), enabled)
 }
 
 fn nav_item(ui: &mut egui::Ui, selected: bool, icon: &str, title: &str, desc: &str) -> bool {
-    let fill = if selected {
-        ACCENT_DARK
-    } else {
-        egui::Color32::TRANSPARENT
-    };
-    let stroke = if selected {
-        egui::Stroke::new(1.0_f32, ACCENT)
-    } else {
-        egui::Stroke::NONE
-    };
-    let text_color = if selected { TEXT_MAIN } else { TEXT_MUTED };
-    let icon_color = if selected {
-        egui::Color32::WHITE
-    } else {
-        egui::Color32::from_rgb(122, 166, 255)
-    };
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        icon,
-        0.0,
-        egui::TextFormat {
-            font_id: egui::FontId::proportional(16.0),
-            color: icon_color,
-            valign: egui::Align::Center,
-            ..Default::default()
-        },
+    let h = 33.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), h),
+        egui::Sense::click(),
     );
-    job.append(
-        &format!("   {}", title),
-        0.0,
-        egui::TextFormat {
-            font_id: egui::FontId::proportional(13.5),
-            color: text_color,
-            valign: egui::Align::Center,
-            ..Default::default()
-        },
-    );
-    let resp = ui
-        .add(
-            egui::Button::new(job)
-                .fill(fill)
-                .stroke(stroke)
-                .rounding(6.0)
-                .min_size(egui::vec2(ui.available_width(), 27.0)),
-        )
-        .on_hover_text(desc);
-    resp.clicked()
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let id = ui.id().with((
+        "nav",
+        title,
+        rect.left().round() as i32,
+        rect.top().round() as i32,
+    ));
+    let hover_t = ui.ctx().animate_bool_with_time(id, resp.hovered(), 0.1);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let fill = if selected {
+            BG_CARD_TOP
+        } else if hover_t > 0.01 {
+            let t = hover_t;
+            egui::Color32::from_rgb(
+                (BG_PANEL.r() as f32 + (BG_CARD.r() as f32 - BG_PANEL.r() as f32) * t) as u8,
+                (BG_PANEL.g() as f32 + (BG_CARD.g() as f32 - BG_PANEL.g() as f32) * t) as u8,
+                (BG_PANEL.b() as f32 + (BG_CARD.b() as f32 - BG_PANEL.b() as f32) * t) as u8,
+            )
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        if fill != egui::Color32::TRANSPARENT {
+            p.rect_filled(rect, egui::Rounding::same(6.0), fill);
+        }
+        let icon_color = if selected {
+            ACCENT
+        } else {
+            mix(TEXT_DIM, TEXT_MUTED, hover_t)
+        };
+        let text_color = if selected {
+            egui::Color32::WHITE
+        } else {
+            mix(TEXT_MUTED, TEXT_MAIN, hover_t)
+        };
+        let icon_font = egui::FontId::new(16.0, egui::FontFamily::Name("icons".into()));
+        let ig = p.layout_no_wrap(icon.to_owned(), icon_font, icon_color);
+        p.galley(
+            egui::pos2(rect.left() + 15.0, rect.center().y - ig.size().y * 0.5),
+            ig,
+            icon_color,
+        );
+        let tg = p.layout_no_wrap(title.to_owned(), f_med(13.2), text_color);
+        p.galley(
+            egui::pos2(rect.left() + 41.0, rect.center().y - tg.size().y * 0.5),
+            tg,
+            text_color,
+        );
+    }
+    let clicked = resp.clicked();
+    resp.on_hover_text(desc);
+    if clicked {
+        sound::play(Sfx::Select);
+    }
+    clicked
 }
 
 fn nav_group(ui: &mut egui::Ui, label: &str) {
-    ui.add_space(3.0);
-    ui.label(
-        egui::RichText::new(label)
-            .size(9.5)
-            .strong()
-            .color(egui::Color32::from_rgb(112, 126, 150)),
+    ui.add_space(10.0);
+    let galley = spaced_galley(ui, label, f_semi(9.3), TEXT_DIM, 1.4);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 16.0),
+        egui::Sense::hover(),
     );
+    let pos = egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(pos, galley, TEXT_DIM);
+    ui.add_space(2.0);
 }
 
 impl App {
     fn sidebar_ui(&mut self, ctx: &egui::Context) {
         let mut chosen_tab: Option<Tab> = None;
+        let icon_tex = self.icon_tex.clone();
         egui::SidePanel::left("sidebar")
             .resizable(true)
-            .default_width(238.0)
-            .width_range(220.0..=320.0)
+            .default_width(252.0)
+            .width_range(236.0..=340.0)
             .frame(
                 egui::Frame::none()
                     .fill(BG_PANEL)
-                    .inner_margin(egui::Margin::same(10.0)),
+                    .stroke(egui::Stroke::NONE)
+                    .inner_margin(egui::Margin {
+                        left: 12.0,
+                        right: 12.0,
+                        top: 14.0,
+                        bottom: 12.0,
+                    }),
             )
             .show(ctx, |ui| {
+                // subtle right edge line
+                let panel_rect = ui.max_rect().expand2(egui::vec2(12.0, 14.0));
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(panel_rect.right(), panel_rect.top()),
+                        egui::pos2(panel_rect.right(), panel_rect.bottom()),
+                    ],
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(21, 29, 41)),
+                );
+
+                // brand block with the mascot face as the app mark
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(ph::CUBE_TRANSPARENT)
-                            .size(27.0)
-                            .color(ACCENT),
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new("CrowbarRS")
-                                .size(19.0)
-                                .strong()
-                                .color(TEXT_MAIN),
+                    let (logo_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                    if let Some(tex) = &icon_tex {
+                        ui.put(
+                            logo_rect,
+                            egui::Image::new(egui::load::SizedTexture::new(
+                                tex.id(),
+                                logo_rect.size(),
+                            ))
+                            .rounding(egui::Rounding::same(10.0)),
                         );
-                        muted(ui, "Source + GoldSrc asset toolkit");
+                    } else {
+                        ui.painter().rect_filled(
+                            logo_rect,
+                            egui::Rounding::same(11.0),
+                            ACCENT_DIM,
+                        );
+                        ui.painter().text(
+                            logo_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            ph::CUBE_TRANSPARENT,
+                            egui::FontId::new(24.0, egui::FontFamily::Name("icons".into())),
+                            ACCENT_HI,
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(
+                            "CROWBAR",
+                            0.0,
+                            egui::TextFormat {
+                                font_id: f_bold(19.0),
+                                color: TEXT_MAIN,
+                                extra_letter_spacing: 0.6,
+                                valign: egui::Align::Center,
+                                ..Default::default()
+                            },
+                        );
+                        job.append(
+                            "RS",
+                            0.0,
+                            egui::TextFormat {
+                                font_id: f_bold(19.0),
+                                color: ACCENT,
+                                extra_letter_spacing: 0.6,
+                                valign: egui::Align::Center,
+                                ..Default::default()
+                            },
+                        );
+                        let galley = ui.fonts(|f| f.layout_job(job));
+                        ui.add(egui::Label::new(galley).selectable(false));
                     });
                 });
-                ui.add_space(4.0);
-                ui.separator();
+                ui.add_space(10.0);
+                rs_separator(ui);
                 ui.add_space(2.0);
                 ui.spacing_mut().item_spacing.y = 3.0;
                 let groups: [(&str, &[(&str, &str, &str, Tab)]); 5] = [
@@ -326,7 +364,7 @@ impl App {
                     ),
                     (
                         "INSPECT",
-                        &[(ph::CUBE, "View / 3D", "Model info and 3D preview", Tab::View)],
+                        &[(ph::EYE, "View / 3D", "Model info and 3D preview", Tab::View)],
                     ),
                     (
                         "PACKAGES",
@@ -365,16 +403,18 @@ impl App {
                         }
                     });
                 let footer_y = ui.available_height();
-                if footer_y > 48.0 {
+                if footer_y > 34.0 {
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                        muted(
-                            ui,
-                            &format!(
-                                "v{} · Drop a file anywhere to open it",
-                                env!("CARGO_PKG_VERSION")
-                            ),
+                        ui.label(
+                            egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .font(f_mono(9.5))
+                                .color(TEXT_DIM),
                         );
-                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Drop a file onto the window to open it")
+                                .font(f_reg(10.0))
+                                .color(TEXT_DIM),
+                        );
                     });
                 }
             });
@@ -387,7 +427,7 @@ impl App {
     // ------------------------------------------------------------ pages
 
     fn ui_decompile(&mut self, ui: &mut egui::Ui) {
-        card(ui, ph::CUBE, "Source model", |ui| {
+        card(ui, ph::PACKAGE, "Source model", |ui| {
             path_field(
                 ui,
                 "MDL file or folder",
@@ -396,16 +436,15 @@ impl App {
                 PathTarget::Input,
             );
             ui.horizontal(|ui| {
-                if ui
-                    .button(format!("{}  Choose folder…", ph::FOLDER_OPEN))
+                if rs_button(ui, format!("{}  Choose folder…", ph::FOLDER_OPEN))
                     .clicked()
                 {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
                         self.input = p.to_string_lossy().into_owned();
                     }
                 }
-                ui.checkbox(&mut self.settings.stricter_format, "Stricter SMD format");
-                ui.checkbox(&mut self.settings.mixed_case, "Mixed-case QC keywords");
+                rs_checkbox(ui, &mut self.settings.stricter_format, "Stricter SMD format");
+                rs_checkbox(ui, &mut self.settings.mixed_case, "Mixed-case QC keywords");
             });
         });
         card(ui, ph::FOLDER_OPEN, "Destination", |ui| {
@@ -426,7 +465,7 @@ impl App {
                     &[("work_folder", "Work folder"), ("subfolder", "Subfolder from MDL")],
                     "",
                 );
-                if ui.button(format!("{}  Resolve", ph::ARROW_RIGHT)).clicked() {
+                if rs_button(ui, format!("{}  Resolve", ph::ARROW_RIGHT)).clicked() {
                     resolve = true;
                 }
             });
@@ -487,47 +526,47 @@ impl App {
         });
         card(ui, ph::CHECK_SQUARE, "Mesh, animation and QC outputs", |ui| {
             ui.columns(2, |cols| {
-                cols[0].checkbox(&mut self.settings.out_qc, "QC file (.qc)");
-                cols[0].checkbox(&mut self.settings.out_reference_smd, "Reference mesh SMD (LOD0)");
-                cols[0].checkbox(&mut self.settings.out_lod_smd, "LOD mesh SMDs");
-                cols[0].checkbox(&mut self.settings.out_bone_anim_smd, "Bone animation SMDs");
-                cols[0].checkbox(&mut self.settings.bone_anim_subfolder, "  animations in subfolder");
-                cols[0].checkbox(&mut self.settings.out_physics_smd, "Physics mesh SMD");
-                cols[0].checkbox(&mut self.settings.out_vta, "Vertex animation VTA files");
-                cols[0].checkbox(&mut self.settings.out_texture_bmp, "Texture BMP files");
-                cols[1].checkbox(&mut self.settings.out_log, "Decompile log file");
-                cols[1].checkbox(&mut self.settings.debug_info, "Debug info VMT comments");
-                cols[1].checkbox(&mut self.settings.debug_info_files, "Debug accessed-bytes files");
-                cols[1].checkbox(&mut self.settings.procedural_bones_vrd, "Procedural bones VRD");
-                cols[1].checkbox(&mut self.settings.declare_sequence_qci, "DeclareSequence QCI");
-                cols[1].checkbox(&mut self.settings.group_into_qci, "Group QC into QCI files");
-                cols[1].checkbox(&mut self.settings.folder_for_each_model, "Folder for each model");
-                cols[1].checkbox(&mut self.settings.seqkv_as_sequence, "All sequences as $sequence");
+                rs_checkbox(&mut cols[0], &mut self.settings.out_qc, "QC file (.qc)");
+                rs_checkbox(&mut cols[0], &mut self.settings.out_reference_smd, "Reference mesh SMD (LOD0)");
+                rs_checkbox(&mut cols[0], &mut self.settings.out_lod_smd, "LOD mesh SMDs");
+                rs_checkbox(&mut cols[0], &mut self.settings.out_bone_anim_smd, "Bone animation SMDs");
+                rs_checkbox(&mut cols[0], &mut self.settings.bone_anim_subfolder, "  animations in subfolder");
+                rs_checkbox(&mut cols[0], &mut self.settings.out_physics_smd, "Physics mesh SMD");
+                rs_checkbox(&mut cols[0], &mut self.settings.out_vta, "Vertex animation VTA files");
+                rs_checkbox(&mut cols[0], &mut self.settings.out_texture_bmp, "Texture BMP files");
+                rs_checkbox(&mut cols[1], &mut self.settings.out_log, "Decompile log file");
+                rs_checkbox(&mut cols[1], &mut self.settings.debug_info, "Debug info VMT comments");
+                rs_checkbox(&mut cols[1], &mut self.settings.debug_info_files, "Debug accessed-bytes files");
+                rs_checkbox(&mut cols[1], &mut self.settings.procedural_bones_vrd, "Procedural bones VRD");
+                rs_checkbox(&mut cols[1], &mut self.settings.declare_sequence_qci, "DeclareSequence QCI");
+                rs_checkbox(&mut cols[1], &mut self.settings.group_into_qci, "Group QC into QCI files");
+                rs_checkbox(&mut cols[1], &mut self.settings.folder_for_each_model, "Folder for each model");
+                rs_checkbox(&mut cols[1], &mut self.settings.seqkv_as_sequence, "All sequences as $sequence");
             });
         });
         card(ui, ph::SLIDERS, "QC and material options", |ui| {
             ui.columns(2, |cols| {
-                cols[0].checkbox(
+                rs_checkbox(&mut cols[0], 
                     &mut self.settings.remove_path_from_smd_materials,
                     "Move texture paths to $cdmaterials",
                 );
-                cols[0].checkbox(
+                rs_checkbox(&mut cols[0], 
                     &mut self.settings.qc_only_changed_materials,
                     "Only changed materials in $texturegroup",
                 );
-                cols[0].checkbox(
+                rs_checkbox(&mut cols[0], 
                     &mut self.settings.qc_include_define_bone_lines,
                     "Include $definebone lines in QC",
                 );
-                cols[0].checkbox(
+                rs_checkbox(&mut cols[0], 
                     &mut self.settings.use_non_valve_uv_conversion,
                     "Non-Valve UV conversion",
                 );
-                cols[1].checkbox(
+                rs_checkbox(&mut cols[1], 
                     &mut self.settings.prefix_file_names_with_model_name,
                     "Prefix mesh names with model name",
                 );
-                cols[1].checkbox(
+                rs_checkbox(&mut cols[1], 
                     &mut self.settings.skin_family_single_line,
                     "Skin family on one line",
                 );
@@ -550,7 +589,7 @@ impl App {
                 "Select a .qc file, or a folder of QCs with recursive mode enabled.",
                 PathTarget::CompileQc,
             );
-            ui.checkbox(
+            rs_checkbox(ui, 
                 &mut self.settings.compile_recursive,
                 "Folder mode: compile subfolders recursively",
             );
@@ -570,11 +609,10 @@ impl App {
             );
             let mut resolve = false;
             ui.horizontal(|ui| {
-                if ui.button(format!("{}  Resolve output dir", ph::ARROW_RIGHT)).clicked() {
+                if rs_button(ui, format!("{}  Resolve output dir", ph::ARROW_RIGHT)).clicked() {
                     resolve = true;
                 }
-                if ui
-                    .button(format!("{}  Select game folder…", ph::FOLDER_OPEN))
+                if rs_button(ui, format!("{}  Select game folder…", ph::FOLDER_OPEN))
                     .clicked()
                 {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
@@ -603,7 +641,7 @@ impl App {
             );
         });
         card(ui, ph::STACK, "Automatic LODs", |ui| {
-            ui.checkbox(
+            rs_checkbox(ui, 
                 &mut self.settings.compile_auto_lod,
                 "Generate LOD models automatically during compile",
             );
@@ -637,22 +675,22 @@ impl App {
         card(ui, ph::GEAR, "Compiler options", |ui| {
             text_field(ui, "Additional options text", &mut self.settings.compile_options_text, "Passed to studiomdl after CrowbarRS flags.");
             ui.columns(2, |cols| {
-                cols[0].checkbox(&mut self.settings.compile_nop4, "-nop4");
-                cols[0].checkbox(&mut self.settings.compile_verbose, "-verbose");
-                cols[0].checkbox(&mut self.settings.compile_log, "Write compile-log.txt");
-                cols[1].checkbox(
+                rs_checkbox(&mut cols[0], &mut self.settings.compile_nop4, "-nop4");
+                rs_checkbox(&mut cols[0], &mut self.settings.compile_verbose, "-verbose");
+                rs_checkbox(&mut cols[0], &mut self.settings.compile_log, "Write compile-log.txt");
+                rs_checkbox(&mut cols[1], 
                     &mut self.settings.compile_define_bones,
                     "Extract $definebone from compiler output",
                 );
-                cols[1].checkbox(
+                rs_checkbox(&mut cols[1], 
                     &mut self.settings.compile_define_bones_create_file,
                     "DefineBones: create QCI file",
                 );
-                cols[1].checkbox(
+                rs_checkbox(&mut cols[1], 
                     &mut self.settings.compile_define_bones_overwrite_qci,
                     "DefineBones: overwrite existing QCI",
                 );
-                cols[1].checkbox(
+                rs_checkbox(&mut cols[1], 
                     &mut self.settings.compile_define_bones_modify_qc,
                     "DefineBones: append $include to QC",
                 );
@@ -732,7 +770,7 @@ impl App {
             text_field(ui, "GMA tags (comma separated)", &mut self.settings.pack_gma_tags, "Example: Model, Prop");
         });
         card(ui, ph::SLIDERS, "Packing options", |ui| {
-            ui.checkbox(
+            rs_checkbox(ui, 
                 &mut self.settings.pack_multi_vpk,
                 "Multi-file VPK (_dir.vpk + _000.vpk sibling archives)",
             );
@@ -740,13 +778,11 @@ impl App {
                 .settings
                 .pack_mode
                 .eq_ignore_ascii_case("parent_folder");
-            if ui
-                .checkbox(
-                    &mut parent_mode,
-                    "Parent folder mode: pack every child folder",
-                )
-                .changed()
-            {
+            if rs_checkbox(
+                ui,
+                &mut parent_mode,
+                "Parent folder mode: pack every child folder",
+            ) {
                 self.settings.pack_mode = if parent_mode {
                     "parent_folder".to_string()
                 } else {
@@ -777,11 +813,11 @@ impl App {
             );
             text_field(ui, "Pack options text", &mut self.settings.pack_options_text, "Recorded in pack-log.txt / passed to packer.");
             ui.horizontal(|ui| {
-                ui.checkbox(
+                rs_checkbox(ui, 
                     &mut self.settings.pack_ignore_whitelist_warnings,
                     "Ignore whitelist warnings",
                 );
-                ui.checkbox(&mut self.settings.pack_log, "Write pack-log.txt");
+                rs_checkbox(ui, &mut self.settings.pack_log, "Write pack-log.txt");
             });
         });
         ui.horizontal(|ui| {
@@ -802,12 +838,11 @@ impl App {
                 PathTarget::UnpackPackage,
             );
             ui.horizontal(|ui| {
-                ui.checkbox(
+                rs_checkbox(ui, 
                     &mut self.unpack_recursive,
                     "Folder mode: include subfolders",
                 );
-                if ui
-                    .button(format!("{}  Select folder…", ph::FOLDER_OPEN))
+                if rs_button(ui, format!("{}  Select folder…", ph::FOLDER_OPEN))
                     .clicked()
                 {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
@@ -823,7 +858,7 @@ impl App {
                 PathTarget::Output,
             );
             let mut resolve = false;
-            if ui.button(format!("{}  Resolve output folder", ph::ARROW_RIGHT)).clicked() {
+            if rs_button(ui, format!("{}  Resolve output folder", ph::ARROW_RIGHT)).clicked() {
                 resolve = true;
             }
             if resolve {
@@ -859,16 +894,16 @@ impl App {
             );
         });
         card(ui, ph::SLIDERS, "Extraction options", |ui| {
-            ui.checkbox(
+            rs_checkbox(ui, 
                 &mut self.unpack_folder_per_package,
                 "Unpack into a folder for each package",
             );
-            ui.checkbox(
+            rs_checkbox(ui, 
                 &mut self.unpack_keep_full_path,
                 "Keep full path inside package",
             );
             text_field(ui, "Strip path prefix", &mut self.unpack_strip_prefix, "Relative path prefix to remove when Keep full path is off.");
-            ui.checkbox(&mut self.unpack_log_file, "Write unpack-log.txt");
+            rs_checkbox(ui, &mut self.unpack_log_file, "Write unpack-log.txt");
         });
         ui.horizontal(|ui| {
             if primary_action(ui, ph::FOLDER_OPEN, "Unpack", !self.input.trim().is_empty()) {
@@ -887,26 +922,16 @@ impl App {
                 .parse::<u32>()
                 .ok()
                 .and_then(crate::games::info_for_app);
-            let selected_text = current
-                .map(|g| format!("{} ({})", g.name, g.app_id))
-                .unwrap_or_else(|| "Custom / unknown app".to_string());
-            ui.label(egui::RichText::new("Game profile").size(12.5).color(TEXT_MUTED));
-            egui::ComboBox::from_id_salt("dl_profile")
-                .selected_text(selected_text)
-                .width(380.0)
-                .show_ui(ui, |ui| {
-                    for g in crate::games::STEAM_APP_INFOS {
-                        if ui
-                            .selectable_label(
-                                self.ws_app.trim() == g.app_id.to_string(),
-                                format!("{} ({})", g.name, g.app_id),
-                            )
-                            .clicked()
-                        {
-                            self.ws_app = g.app_id.to_string();
-                        }
-                    }
-                });
+            let profiles: Vec<(String, String)> = crate::games::STEAM_APP_INFOS
+                .iter()
+                .map(|g| (g.app_id.to_string(), format!("{} ({})", g.name, g.app_id)))
+                .collect();
+            let profile_opts: Vec<(&str, &str)> = profiles
+                .iter()
+                .map(|(a, b)| (a.as_str(), b.as_str()))
+                .collect();
+            field_label(ui, "Game profile");
+            rs_combo(ui, "dl_profile", &mut self.ws_app, &profile_opts, 380.0);
             if let Some(g) = current {
                 let exts = if g.content_extensions.is_empty() {
                     "any content".to_string()
@@ -941,7 +966,7 @@ impl App {
                 "Leave empty to resolve from the download output option.",
                 PathTarget::WsOutdir,
             );
-            if ui.button(format!("{}  Resolve output folder", ph::ARROW_RIGHT)).clicked() {
+            if rs_button(ui, format!("{}  Resolve output folder", ph::ARROW_RIGHT)).clicked() {
                 self.ws_outdir =
                     crate::settings::resolve_download_output(&self.settings)
                         .to_string_lossy()
@@ -962,18 +987,18 @@ impl App {
                 "",
                 PathTarget::WsOutdir,
             );
-            ui.checkbox(&mut self.ws_unpack, "Unpack downloaded package after download");
-            ui.checkbox(
+            rs_checkbox(ui, &mut self.ws_unpack, "Unpack downloaded package after download");
+            rs_checkbox(ui, 
                 &mut self.settings.download_convert_expected,
                 "Convert to expected file or folder (GMod .lzma to .gma)",
             );
-            ui.separator();
+            rs_separator(ui);
             ui.label(egui::RichText::new("File name options").strong());
             ui.columns(2, |cols| {
-                cols[0].checkbox(&mut self.settings.download_use_item_id, "Use item ID as file name");
-                cols[0].checkbox(&mut self.settings.download_prepend_title, "Prepend item title");
-                cols[1].checkbox(&mut self.settings.download_append_datetime, "Append update date/time");
-                cols[1].checkbox(&mut self.settings.download_replace_spaces, "Replace spaces with underscores");
+                rs_checkbox(&mut cols[0], &mut self.settings.download_use_item_id, "Use item ID as file name");
+                rs_checkbox(&mut cols[0], &mut self.settings.download_prepend_title, "Prepend item title");
+                rs_checkbox(&mut cols[1], &mut self.settings.download_append_datetime, "Append update date/time");
+                rs_checkbox(&mut cols[1], &mut self.settings.download_replace_spaces, "Replace spaces with underscores");
             });
         });
         ui.horizontal(|ui| {
@@ -995,7 +1020,7 @@ impl App {
                 PathTarget::WsFolder,
             );
             ui.horizontal(|ui| {
-                if ui.button(format!("{}  Read addon.json", ph::FILE_CODE)).clicked() {
+                if rs_button(ui, format!("{}  Read addon.json", ph::FILE_CODE)).clicked() {
                     let p = PathBuf::from(&self.ws_folder).join("addon.json");
                     match tools::read_addon_json(&p) {
                         Ok(info) => {
@@ -1014,7 +1039,7 @@ impl App {
                         Err(e) => self.status = format!("Error: {:#}", e),
                     }
                 }
-                if ui.button(format!("{}  Read workshop item metadata", ph::GLOBE)).clicked() {
+                if rs_button(ui, format!("{}  Read workshop item metadata", ph::GLOBE)).clicked() {
                     self.status = "Use Download to inspect Workshop items; Read addon.json reads local metadata.".to_string();
                 }
                 muted(ui, "addon.json title/tags are filled automatically when present.");
@@ -1030,13 +1055,9 @@ impl App {
         card(ui, ph::CLIPBOARD_TEXT, "Workshop details", |ui| {
             text_field(ui, "Title", &mut self.ws_title, "");
             text_field(ui, "Tags (comma separated)", &mut self.ws_tags, "GMod example: ServerContent, Model, Prop");
-            ui.label(egui::RichText::new("Description").size(12.5).color(TEXT_MUTED));
-            ui.add(
-                egui::TextEdit::multiline(&mut self.ws_desc)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add_space(5.0);
+            field_label(ui, "Description");
+            rs_text_area(ui, &mut self.ws_desc, 3, false);
+            ui.add_space(6.0);
             text_field(ui, "Change note", &mut self.ws_changenote, "Update notes for this revision.");
             ui.columns(2, |cols| {
                 text_field(&mut cols[0], "App ID (4000 = GMod gmpublish)", &mut self.ws_pub_app, "");
@@ -1071,18 +1092,18 @@ impl App {
         });
         card(ui, ph::GLOBE, "Published items", |ui| {
             ui.horizontal(|ui| {
-                if ui.button(format!("{}  List published items (gmpublish list)", ph::GLOBE)).clicked() {
+                if rs_button(ui, format!("{}  List published items (gmpublish list)", ph::GLOBE)).clicked() {
                     let tool = opt_path(&self.ws_gmpublish);
                     match tools::list_workshop_gmpublish(tool.as_deref()) {
                         Ok(out) => self.status = out.trim().to_string(),
                         Err(e) => self.status = format!("Error: {:#}", e),
                     }
                 }
-                ui.checkbox(
+                rs_checkbox(ui, 
                     &mut self.ws_confirm_delete,
                     "Confirm delete (DeleteItemForm)",
                 );
-                if ui.button(format!("{}  Delete item…", ph::TRASH)).clicked() {
+                if rs_danger_button(ui, format!("{}  Delete item…", ph::TRASH), true).clicked() {
                     let id: u64 = self.ws_pub_id.trim().parse().unwrap_or(0);
                     match tools::delete_workshop_item(id, self.ws_confirm_delete) {
                         Ok(m) => self.status = m,
@@ -1136,24 +1157,19 @@ impl App {
             );
             self.view_override_version = ver;
             ui.horizontal(|ui| {
-                if ui.button(format!("{}  Inspect model", ph::MAGNIFYING_GLASS)).clicked() {
+                if rs_button(ui, format!("{}  Inspect model", ph::MAGNIFYING_GLASS)).clicked() {
                     self.run_info();
                 }
-                if ui.button(format!("{}  Clear", ph::X)).clicked() {
+                if rs_button(ui, format!("{}  Clear", ph::X)).clicked() {
                     self.info_text.clear();
                 }
                 muted(ui, "Output is shown below; scroll for full details.");
             });
             if !self.info_text.is_empty() {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.info_text)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_rows(10)
-                        .desired_width(f32::INFINITY),
-                );
+                rs_text_area(ui, &mut self.info_text, 10, true);
             }
         });
-        card(ui, ph::CUBE, "3D Preview", |ui| {
+        card(ui, ph::EYE, "3D Preview", |ui| {
             path_field(
                 ui,
                 "Model file (MDL) or reference SMD",
@@ -1162,20 +1178,21 @@ impl App {
                 PathTarget::ViewSmd,
             );
             ui.horizontal(|ui| {
-                if ui.button(format!("{}  Load model", ph::CUBE)).clicked() {
+                if rs_button(ui, format!("{}  Load model", ph::PACKAGE)).clicked() {
                     let path = PathBuf::from(self.view_smd.trim());
                     match crate::viewer::load_preview_mesh(&path) {
                         Ok(m) => {
-                            self.status = format!(
+                            let msg = format!(
                                 "Loaded {} ({} triangles, radius {:.2})",
                                 self.view_smd,
                                 m.tris.len(),
                                 m.radius
                             );
+                            self.finish_status(msg);
                             self.view_mesh = Some(m);
                         }
                         Err(e) => {
-                            self.status = format!("Error loading model: {:#}", e);
+                            self.finish_status(format!("Error loading model: {:#}", e));
                             self.view_mesh = None;
                         }
                     }
@@ -1187,7 +1204,7 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            ui.separator();
+            rs_separator(ui);
             ui.add_space(6.0);
             path_field(
                 ui,
@@ -1197,26 +1214,27 @@ impl App {
                 PathTarget::ViewAnim,
             );
             ui.horizontal(|ui| {
-                if ui.button(format!("{}  Load Anim", ph::PLAY)).clicked() {
+                if rs_button(ui, format!("{}  Load Anim", ph::PLAY)).clicked() {
                     match crate::viewer::load_animation_smd(&PathBuf::from(self.view_anim.trim())) {
                         Ok(c) => {
-                            self.status = format!(
+                            let msg = format!(
                                 "Loaded animation {} ({} frames)",
                                 self.view_anim,
                                 c.frames.len()
                             );
+                            self.finish_status(msg);
                             self.view_clip = Some(c);
                             self.view_frame = 0.0;
                             self.view_time = 0.0;
                         }
                         Err(e) => {
-                            self.status = format!("Error loading anim: {:#}", e);
+                            self.finish_status(format!("Error loading anim: {:#}", e));
                             self.view_clip = None;
                         }
                     }
                 }
                 if self.view_clip.is_some() {
-                    if ui.button(format!("{}  Clear animation", ph::X)).clicked() {
+                    if rs_button(ui, format!("{}  Clear animation", ph::X)).clicked() {
                         self.view_clip = None;
                         self.view_playing = false;
                         self.view_frame = 0.0;
@@ -1227,7 +1245,7 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            ui.separator();
+            rs_separator(ui);
             path_field(
                 ui,
                 "GMod game folder (garrysmod)",
@@ -1236,29 +1254,20 @@ impl App {
                 PathTarget::ViewGame,
             );
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("GMod playermodel animation")
-                        .size(12.5)
-                        .color(TEXT_MUTED),
-                );
-                egui::ComboBox::from_id_salt("view_gmod_activity")
-                    .selected_text(self.view_activity.clone())
-                    .show_ui(ui, |ui| {
-                        for a in [
-                            "walk",
-                            "run",
-                            "idle",
-                            "crouchwalk",
-                            "crouchidle",
-                            "swim",
-                            "jump",
-                        ] {
-                            ui.selectable_value(&mut self.view_activity, a.to_string(), a);
-                        }
-                    });
-                ui.checkbox(&mut self.view_jigglebones, "Simular jigglebones");
-                if ui
-                    .button(format!("{}  Load GMod animation", ph::PLAY))
+                let acts = [
+                    ("walk", "walk"),
+                    ("run", "run"),
+                    ("idle", "idle"),
+                    ("crouchwalk", "crouchwalk"),
+                    ("crouchidle", "crouchidle"),
+                    ("swim", "swim"),
+                    ("jump", "jump"),
+                ];
+                field_label(ui, "Activity");
+                rs_combo(ui, "view_gmod_activity", &mut self.view_activity, &acts, 138.0);
+                ui.add_space(4.0);
+                rs_checkbox(ui, &mut self.view_jigglebones, "Simular jigglebones");
+                if rs_button(ui, format!("{}  Load GMod animation", ph::PLAY))
                     .clicked()
                 {
                     let path = PathBuf::from(self.view_smd.trim());
@@ -1267,8 +1276,9 @@ impl App {
                         .map(|e| e.to_string_lossy().to_lowercase())
                         .unwrap_or_default();
                     if ext != "mdl" {
-                        self.status =
-                            "GMod animation requires a compiled .mdl playermodel".to_string();
+                        self.finish_status(
+                            "Error: GMod animation requires a compiled .mdl playermodel".to_string(),
+                        );
                     } else {
                         let gd = {
                             let s = self.view_game.trim();
@@ -1301,20 +1311,22 @@ impl App {
                                         "desactivados".to_string()
                                     }
                                 );
-                                self.status = format!(
+                                let msg = format!(
                                     "Loaded GMod animation {} ({} frames) from {}",
                                     ga.animation,
                                     ga.clip.frames.len(),
                                     ga.source
                                 );
+                                self.finish_status(msg);
                                 self.view_clip = Some(ga.clip);
                                 self.view_frame = 0.0;
                                 self.view_time = 0.0;
                                 self.view_playing = true;
                             }
                             Err(e) => {
-                                self.status =
-                                    format!("Error loading GMod animation: {:#}", e);
+                                self.finish_status(
+                                    format!("Error loading GMod animation: {:#}", e),
+                                );
                                 self.view_anim_info.clear();
                             }
                         }
@@ -1333,15 +1345,24 @@ impl App {
                 let fps = if clip.fps > 0.0 { clip.fps } else { 30.0 };
                 let max_frame = (clip.frames.len().saturating_sub(1)) as f32;
                 ui.horizontal(|ui| {
-                    ui.checkbox(
+                    rs_checkbox(
+                        ui,
                         &mut self.view_playing,
-                        format!("Play animation ({:.0} fps)", fps),
+                        &format!("Play animation ({:.0} fps)", fps),
                     );
-                    ui.add(
-                        egui::Slider::new(&mut self.view_frame, 0.0..=max_frame)
-                            .text("Frame"),
+                    ui.add_space(4.0);
+                    field_label(ui, "Frame");
+                    rs_slider(ui, &mut self.view_frame, 0.0..=(max_frame.max(0.0001)), 190.0);
+                    let fg = f_mono(11.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{:>3} / {}",
+                            self.view_frame.round() as i64,
+                            clip.frames.len().saturating_sub(1)
+                        ))
+                        .font(fg)
+                        .color(TEXT_MUTED),
                     );
-                    muted(ui, &format!("{} frames", clip.frames.len()));
                 });
                 if self.view_playing && clip.frames.len() > 1 {
                     self.view_time += ctx.input(|i| i.predicted_dt);
@@ -1350,8 +1371,7 @@ impl App {
                     ctx.request_repaint_after(Duration::from_millis(33));
                 }
                 ui.horizontal(|ui| {
-                    if ui
-                        .button(format!("{}  Export PNG (frame)", ph::DOWNLOAD_SIMPLE))
+                    if rs_button(ui, format!("{}  Export PNG (frame)", ph::DOWNLOAD_SIMPLE))
                         .clicked()
                     {
                         let stem = Path::new(self.view_smd.trim())
@@ -1398,8 +1418,7 @@ impl App {
                             }
                         }
                     }
-                    if ui
-                        .button(format!("{}  Export GIF (loop)", ph::DOWNLOAD_SIMPLE))
+                    if rs_button(ui, format!("{}  Export GIF (loop)", ph::DOWNLOAD_SIMPLE))
                         .clicked()
                     {
                         let stem = Path::new(self.view_smd.trim())
@@ -1549,24 +1568,24 @@ impl App {
                 PathTarget::EditQc,
             );
             ui.horizontal(|ui| {
-                if ui.button(format!("{}  Use in Compile", ph::HAMMER)).clicked() {
+                if rs_button(ui, format!("{}  Use in Compile", ph::HAMMER)).clicked() {
                     self.compile_qc = self.edit_qc.clone();
                     self.settings.last_qc = self.edit_qc.clone();
                     let _ = crate::settings::save_settings(&self.settings);
                     self.set_tab(Tab::Compile);
                     self.status = "QC loaded in Compile".to_string();
                 }
-                if ui.button(format!("{}  Decompile", ph::ARROW_FAT_LINES_DOWN)).clicked() {
+                if rs_button(ui, format!("{}  Decompile", ph::ARROW_FAT_LINES_DOWN)).clicked() {
                     self.run_edit_decompile();
                 }
-                if ui.button(format!("{}  Open in system editor", ph::ARROW_SQUARE_OUT)).clicked() {
+                if rs_button(ui, format!("{}  Open in system editor", ph::ARROW_SQUARE_OUT)).clicked() {
                     let path = self.edit_qc.clone();
                     match std::process::Command::new("xdg-open").arg(&path).spawn() {
                         Ok(_) => self.status = format!("Opening {}", path),
                         Err(e) => self.status = format!("Error opening editor: {}", e),
                     }
                 }
-                if ui.button(format!("{}  Reload preview", ph::ARROWS_CLOCKWISE)).clicked() {
+                if rs_button(ui, format!("{}  Reload preview", ph::ARROWS_CLOCKWISE)).clicked() {
                     match std::fs::read_to_string(self.edit_qc.trim()) {
                         Ok(t) => {
                             self.edit_preview = t;
@@ -1587,18 +1606,13 @@ impl App {
                     "Press Reload preview to show the selected QC file contents here.",
                 );
             } else {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.edit_preview)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_rows(18)
-                        .desired_width(f32::INFINITY),
-                );
+                rs_text_area(ui, &mut self.edit_preview, 18, true);
             }
         });
     }
 
     fn ui_patch(&mut self, ui: &mut egui::Ui) {
-        card(ui, ph::CUBE, "Target model", |ui| {
+        card(ui, ph::PACKAGE, "Target model", |ui| {
             path_field(
                 ui,
                 "MDL file or folder",
@@ -1606,33 +1620,33 @@ impl App {
                 "Patched copies are written as <name>_patched.mdl.",
                 PathTarget::PatchMdl,
             );
-            ui.checkbox(
+            rs_checkbox(ui, 
                 &mut self.patch_recursive,
                 "Folder mode: include subfolders",
             );
         });
         card(ui, ph::PENCIL_SIMPLE, "Identity and illumination", |ui| {
             text_field(ui, "Internal MDL name", &mut self.patch_internal, "64-character internal name field.");
-            ui.label(egui::RichText::new("Illumination position (X Y Z)").size(12.5).color(TEXT_MUTED));
+            field_label(ui, "Illumination position (X Y Z)");
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.patch_illum_x).hint_text("X"));
-                ui.add(egui::TextEdit::singleline(&mut self.patch_illum_y).hint_text("Y"));
-                ui.add(egui::TextEdit::singleline(&mut self.patch_illum_z).hint_text("Z"));
+                rs_singleline_styled(ui, &mut self.patch_illum_x, "X", 92.0);
+                rs_singleline_styled(ui, &mut self.patch_illum_y, "Y", 92.0);
+                rs_singleline_styled(ui, &mut self.patch_illum_z, "Z", 92.0);
             });
-            ui.add_space(5.0);
+            ui.add_space(8.0);
             text_field(ui, "ANI file name", &mut self.patch_ani, "");
             text_field(ui, "CD material path", &mut self.patch_cd, "First CD material path.");
             text_field(ui, "Bodygroup name", &mut self.patch_bodygroup, "First bodygroup name.");
         });
         card(ui, ph::FLAG, "Flags", |ui| {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.patch_ambient, "Ambient Boost");
-                ui.checkbox(&mut self.patch_opaque, "Opaque");
-                ui.checkbox(&mut self.patch_mostly, "Mostly Opaque");
+                rs_checkbox(ui, &mut self.patch_ambient, "Ambient Boost");
+                rs_checkbox(ui, &mut self.patch_opaque, "Opaque");
+                rs_checkbox(ui, &mut self.patch_mostly, "Mostly Opaque");
             });
         });
         card(ui, ph::CROSSHAIR, "Hitbox", |ui| {
-            ui.checkbox(&mut self.patch_hb_enabled, "Edit first hitbox set");
+            rs_checkbox(ui, &mut self.patch_hb_enabled, "Edit first hitbox set");
             if self.patch_hb_enabled {
                 ui.columns(2, |cols| {
                     text_field(&mut cols[0], "Hitbox index", &mut self.patch_hb_index, "");
@@ -1656,10 +1670,7 @@ impl App {
             let mut changed = false;
             ui.horizontal_wrapped(|ui| {
                 for (i, n) in names.into_iter().enumerate() {
-                    if ui
-                        .selectable_label(self.settings.selected_setup == i, n)
-                        .clicked()
-                    {
+                    if rs_selectable(ui, self.settings.selected_setup == i, n) {
                         self.settings.selected_setup = i;
                         changed = true;
                     }
@@ -1669,7 +1680,7 @@ impl App {
                 self.load_setup_fields();
             }
             ui.horizontal(|ui| {
-                if ui.button(format!("{}  Add", ph::PLUS)).clicked() {
+                if rs_button(ui, format!("{}  Add", ph::PLUS)).clicked() {
                     self.sync_setup_fields();
                     let mut s = self.settings.selected().clone();
                     if s.name.trim().is_empty() {
@@ -1680,7 +1691,7 @@ impl App {
                     self.load_setup_fields();
                     self.save_settings();
                 }
-                if ui.button(format!("{}  Clone", ph::COPY)).clicked() {
+                if rs_button(ui, format!("{}  Clone", ph::COPY)).clicked() {
                     self.sync_setup_fields();
                     let mut s = self.settings.selected().clone();
                     s.name = format!("Clone of {}", s.name);
@@ -1689,14 +1700,14 @@ impl App {
                     self.load_setup_fields();
                     self.save_settings();
                 }
-                if ui.button(format!("{}  Delete", ph::TRASH)).clicked() && self.settings.setups.len() > 1 {
+                if rs_button(ui, format!("{}  Delete", ph::TRASH)).clicked() && self.settings.setups.len() > 1 {
                     let idx = self.settings.selected_setup;
                     self.settings.setups.remove(idx);
                     self.settings.selected_setup = idx.min(self.settings.setups.len() - 1);
                     self.load_setup_fields();
                     self.save_settings();
                 }
-                if ui.button(format!("{}  Save profile", ph::FLOPPY_DISK)).clicked() {
+                if rs_button(ui, format!("{}  Save profile", ph::FLOPPY_DISK)).clicked() {
                     self.save_settings();
                 }
             });
@@ -1769,23 +1780,15 @@ impl App {
             );
         });
         card(ui, ph::FOLDERS, "Libraries and macros", |ui| {
-            ui.label(egui::RichText::new("Steam library paths (one per line)").size(12.5).color(TEXT_MUTED));
-            ui.add(
-                egui::TextEdit::multiline(&mut self.su_libraries)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add_space(5.0);
-            ui.label(egui::RichText::new("Macros ($NAME$=value, one per line)").size(12.5).color(TEXT_MUTED));
-            ui.add(
-                egui::TextEdit::multiline(&mut self.su_macros)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY),
-            );
+            field_label(ui, "Steam library paths (one per line)");
+            rs_text_area(ui, &mut self.su_libraries, 3, true);
+            ui.add_space(8.0);
+            field_label(ui, "Macros ($NAME$=value, one per line)");
+            rs_text_area(ui, &mut self.su_macros, 3, true);
         });
         card(ui, ph::PLAY, "Actions", |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button(format!("{}  Run game", ph::GAME_CONTROLLER)).clicked() {
+                if rs_button(ui, format!("{}  Run game", ph::GAME_CONTROLLER)).clicked() {
                     self.sync_setup_fields();
                     let sel = self.settings.selected().clone();
                     let game = PathBuf::from(&sel.game_dir);
@@ -1802,7 +1805,7 @@ impl App {
                         ))
                     });
                 }
-                if ui.button(format!("{}  Run mapping tool", ph::WRENCH)).clicked() {
+                if rs_button(ui, format!("{}  Run mapping tool", ph::WRENCH)).clicked() {
                     self.sync_setup_fields();
                     let sel = self.settings.selected().clone();
                     let game = PathBuf::from(&sel.game_dir);
@@ -1817,7 +1820,7 @@ impl App {
                         ))
                     });
                 }
-                if ui.button(format!("{}  Auto-detect from libraries", ph::MAGNIFYING_GLASS)).clicked() {
+                if rs_button(ui, format!("{}  Auto-detect from libraries", ph::MAGNIFYING_GLASS)).clicked() {
                     self.sync_setup_fields();
                     let detected = crate::settings::autodetect_from_libraries(
                         &self.settings.steam_libraries.clone(),
@@ -1864,7 +1867,7 @@ impl App {
                         )
                     };
                 }
-                if ui.button(format!("{}  Create models folder tree (game VPKs)", ph::FOLDERS)).clicked() {
+                if rs_button(ui, format!("{}  Create models folder tree (game VPKs)", ph::FOLDERS)).clicked() {
                     let path = self.su_game.trim();
                     if path.is_empty() {
                         self.status = "Create models folder tree: Game dir is empty".to_string();
@@ -1885,34 +1888,45 @@ impl App {
     }
 
     fn ui_options(&mut self, ui: &mut egui::Ui) {
+        card(ui, ph::SPEAKER_HIGH, "Interface and feedback", |ui| {
+            rs_checkbox(
+                ui,
+                &mut self.settings.ui_sounds,
+                "UI sounds (selection ticks and completion chimes)",
+            );
+            muted(
+                ui,
+                "Plays a soft tick when selecting workspaces or options and a short chime when a task completes. Toggle off with CROWBARRS_NO_SOUND=1 in the environment.",
+            );
+        });
         card(ui, ph::SLIDERS, "Decompiler defaults", |ui| {
             ui.columns(2, |cols| {
-                cols[0].checkbox(&mut self.settings.stricter_format, "Stricter SMD format (no indent on time lines)");
-                cols[0].checkbox(&mut self.settings.debug_info, "Write decompile debug VMT comments");
-                cols[0].checkbox(&mut self.settings.debug_info_files, "Write debug accessed-bytes files");
-                cols[0].checkbox(&mut self.settings.bone_anim_subfolder, "Bone animations in <model>_anims subfolder");
-                cols[0].checkbox(&mut self.settings.mixed_case, "Mixed-case QC keywords ($ModelName, $BodyGroup)");
-                cols[1].checkbox(&mut self.settings.seqkv_as_sequence, "All sequences as single-line $sequence");
-                cols[1].checkbox(&mut self.settings.skin_family_single_line, "QC skin families on single line");
-                cols[1].checkbox(&mut self.settings.remove_path_from_smd_materials, "Move texture paths to $cdmaterials");
-                cols[1].checkbox(&mut self.settings.qc_only_changed_materials, "Only changed materials in $texturegroup");
-                cols[1].checkbox(&mut self.settings.prefix_file_names_with_model_name, "Prefix mesh names with model name");
+                rs_checkbox(&mut cols[0], &mut self.settings.stricter_format, "Stricter SMD format (no indent on time lines)");
+                rs_checkbox(&mut cols[0], &mut self.settings.debug_info, "Write decompile debug VMT comments");
+                rs_checkbox(&mut cols[0], &mut self.settings.debug_info_files, "Write debug accessed-bytes files");
+                rs_checkbox(&mut cols[0], &mut self.settings.bone_anim_subfolder, "Bone animations in <model>_anims subfolder");
+                rs_checkbox(&mut cols[0], &mut self.settings.mixed_case, "Mixed-case QC keywords ($ModelName, $BodyGroup)");
+                rs_checkbox(&mut cols[1], &mut self.settings.seqkv_as_sequence, "All sequences as single-line $sequence");
+                rs_checkbox(&mut cols[1], &mut self.settings.skin_family_single_line, "QC skin families on single line");
+                rs_checkbox(&mut cols[1], &mut self.settings.remove_path_from_smd_materials, "Move texture paths to $cdmaterials");
+                rs_checkbox(&mut cols[1], &mut self.settings.qc_only_changed_materials, "Only changed materials in $texturegroup");
+                rs_checkbox(&mut cols[1], &mut self.settings.prefix_file_names_with_model_name, "Prefix mesh names with model name");
             });
         });
         card(ui, ph::LIGHTNING, "Auto-open (files opened with CrowbarRS)", |ui| {
             ui.columns(2, |cols| {
-                cols[0].checkbox(&mut self.settings.opt_auto_vpk, "VPK");
+                rs_checkbox(&mut cols[0], &mut self.settings.opt_auto_vpk, "VPK");
                 combo_field(&mut cols[0], "oa_vpk", "VPK action", &mut self.settings.opt_auto_vpk_action,
                     &[("unpack", "Unpack"), ("publish", "Publish"), ("unknown", "Ignore")], "");
-                cols[0].checkbox(&mut self.settings.opt_auto_gma, "GMA");
+                rs_checkbox(&mut cols[0], &mut self.settings.opt_auto_gma, "GMA");
                 combo_field(&mut cols[0], "oa_gma", "GMA action", &mut self.settings.opt_auto_gma_action,
                     &[("unpack", "Unpack"), ("publish", "Publish"), ("unknown", "Ignore")], "");
-                cols[0].checkbox(&mut self.settings.opt_auto_fpx, "FPX (Unpack)");
-                cols[0].checkbox(&mut self.settings.opt_auto_qc, "QC (Compile)");
-                cols[1].checkbox(&mut self.settings.opt_auto_mdl, "MDL");
-                cols[1].checkbox(&mut self.settings.opt_auto_mdl_preview, "  MDL for Preview");
-                cols[1].checkbox(&mut self.settings.opt_auto_mdl_decompile, "  MDL for Decompile");
-                cols[1].checkbox(&mut self.settings.opt_auto_mdl_view, "  MDL for View");
+                rs_checkbox(&mut cols[0], &mut self.settings.opt_auto_fpx, "FPX (Unpack)");
+                rs_checkbox(&mut cols[0], &mut self.settings.opt_auto_qc, "QC (Compile)");
+                rs_checkbox(&mut cols[1], &mut self.settings.opt_auto_mdl, "MDL");
+                rs_checkbox(&mut cols[1], &mut self.settings.opt_auto_mdl_preview, "  MDL for Preview");
+                rs_checkbox(&mut cols[1], &mut self.settings.opt_auto_mdl_decompile, "  MDL for Decompile");
+                rs_checkbox(&mut cols[1], &mut self.settings.opt_auto_mdl_view, "  MDL for View");
                 combo_field(&mut cols[1], "oa_mdl", "MDL action", &mut self.settings.opt_auto_mdl_action,
                     &[("preview", "Preview"), ("decompile", "Decompile"), ("view", "View"), ("unknown", "Ignore")], "");
                 combo_field(&mut cols[1], "oa_folder", "Folder action", &mut self.settings.opt_auto_folder_action,
@@ -1925,9 +1939,9 @@ impl App {
                     &[("unpack", "Unpack"), ("publish", "Publish"), ("unknown", "Ignore")], "");
                 combo_field(&mut cols[0], "dd_gma", "GMA action", &mut self.settings.opt_drag_gma_action,
                     &[("unpack", "Unpack"), ("publish", "Publish"), ("unknown", "Ignore")], "");
-                cols[0].checkbox(&mut self.settings.opt_drag_mdl_preview, "MDL for Preview");
-                cols[0].checkbox(&mut self.settings.opt_drag_mdl_decompile, "MDL for Decompile");
-                cols[0].checkbox(&mut self.settings.opt_drag_mdl_view, "MDL for View");
+                rs_checkbox(&mut cols[0], &mut self.settings.opt_drag_mdl_preview, "MDL for Preview");
+                rs_checkbox(&mut cols[0], &mut self.settings.opt_drag_mdl_decompile, "MDL for Decompile");
+                rs_checkbox(&mut cols[0], &mut self.settings.opt_drag_mdl_view, "MDL for View");
                 combo_field(&mut cols[1], "dd_mdl", "MDL action", &mut self.settings.opt_drag_mdl_action,
                     &[("preview", "Preview"), ("decompile", "Decompile"), ("view", "View"), ("unknown", "Ignore")], "");
                 combo_field(&mut cols[1], "dd_folder", "Folder action", &mut self.settings.opt_drag_folder_action,
@@ -1936,18 +1950,18 @@ impl App {
         });
         card(ui, ph::DESKTOP, "Windows shell integration", |ui| {
             ui.columns(2, |cols| {
-                cols[0].checkbox(&mut self.settings.opt_ctx_menu, "Integrate context-menu items");
-                cols[0].checkbox(&mut self.settings.opt_ctx_submenu, "Integrate as submenu");
-                cols[0].checkbox(&mut self.settings.opt_open_with, "Open With CrowbarRS");
-                cols[0].checkbox(&mut self.settings.opt_open_view_mdl, "View MDL file");
-                cols[0].checkbox(&mut self.settings.opt_open_decompile_mdl, "Decompile MDL file");
-                cols[1].checkbox(&mut self.settings.opt_open_decompile_folder, "Decompile folder");
-                cols[1].checkbox(&mut self.settings.opt_open_decompile_folder_recursive, "Decompile folder and subfolders");
-                cols[1].checkbox(&mut self.settings.opt_open_compile_qc, "Compile QC file");
-                cols[1].checkbox(&mut self.settings.opt_open_compile_folder, "Compile folder");
-                cols[1].checkbox(&mut self.settings.opt_open_compile_folder_recursive, "Compile folder and subfolders");
+                rs_checkbox(&mut cols[0], &mut self.settings.opt_ctx_menu, "Integrate context-menu items");
+                rs_checkbox(&mut cols[0], &mut self.settings.opt_ctx_submenu, "Integrate as submenu");
+                rs_checkbox(&mut cols[0], &mut self.settings.opt_open_with, "Open With CrowbarRS");
+                rs_checkbox(&mut cols[0], &mut self.settings.opt_open_view_mdl, "View MDL file");
+                rs_checkbox(&mut cols[0], &mut self.settings.opt_open_decompile_mdl, "Decompile MDL file");
+                rs_checkbox(&mut cols[1], &mut self.settings.opt_open_decompile_folder, "Decompile folder");
+                rs_checkbox(&mut cols[1], &mut self.settings.opt_open_decompile_folder_recursive, "Decompile folder and subfolders");
+                rs_checkbox(&mut cols[1], &mut self.settings.opt_open_compile_qc, "Compile QC file");
+                rs_checkbox(&mut cols[1], &mut self.settings.opt_open_compile_folder, "Compile folder");
+                rs_checkbox(&mut cols[1], &mut self.settings.opt_open_compile_folder_recursive, "Compile folder and subfolders");
             });
-            if ui.button(format!("{}  Apply file associations (.vpk/.gma/.fpx/.mdl/.qc)", ph::DESKTOP)).clicked() {
+            if rs_button(ui, format!("{}  Apply file associations (.vpk/.gma/.fpx/.mdl/.qc)", ph::DESKTOP)).clicked() {
                 let exe = std::env::current_exe()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| "CrowbarRS".to_string());
@@ -1967,7 +1981,7 @@ impl App {
                 ui,
                 &format!("Settings file: {}", crate::settings::settings_path().display()),
             );
-            if ui.button(format!("{}  Save settings", ph::FLOPPY_DISK)).clicked() {
+            if rs_button(ui, format!("{}  Save settings", ph::FLOPPY_DISK)).clicked() {
                 self.save_settings();
             }
         });
@@ -1985,7 +1999,7 @@ impl App {
             );
         });
         card(ui, ph::SLIDERS, "Installation options", |ui| {
-            ui.checkbox(
+            rs_checkbox(ui, 
                 &mut self.settings.update_to_new_path,
                 "Update to a new folder (keep current version)",
             );
@@ -1998,23 +2012,23 @@ impl App {
                     PathTarget::UpdateNew,
                 );
             }
-            ui.checkbox(
+            rs_checkbox(ui, 
                 &mut self.settings.update_copy_settings,
                 "Copy settings from current version to new version",
             );
         });
         card(ui, ph::PLAY, "Actions", |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button(format!("{}  Check for update", ph::MAGNIFYING_GLASS)).clicked() {
+                if rs_button(ui, format!("{}  Check for update", ph::MAGNIFYING_GLASS)).clicked() {
                     self.run_update(ctx, "check");
                 }
-                if ui.button(format!("{}  Download update", ph::DOWNLOAD_SIMPLE)).clicked() {
+                if rs_button(ui, format!("{}  Download update", ph::DOWNLOAD_SIMPLE)).clicked() {
                     self.run_update(ctx, "download");
                 }
                 if primary_action(ui, ph::ARROWS_CLOCKWISE, "Install update", true) {
                     self.run_update(ctx, "update");
                 }
-                if ui.button(format!("{}  Save settings", ph::FLOPPY_DISK)).clicked() {
+                if rs_button(ui, format!("{}  Save settings", ph::FLOPPY_DISK)).clicked() {
                     self.save_settings();
                 }
             });
@@ -2032,36 +2046,27 @@ impl App {
             ui.vertical(|ui| {
                 ui.label(
                     egui::RichText::new(title)
-                        .size(23.0)
-                        .strong()
+                        .font(f_bold(25.0))
                         .color(TEXT_MAIN),
                 );
                 ui.label(
                     egui::RichText::new(subtitle)
-                        .size(12.5)
+                        .font(f_reg(12.3))
                         .color(TEXT_MUTED),
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button(format!("{}  Save settings", ph::FLOPPY_DISK))
+                if rs_button(ui, format!("{}  Save settings", ph::FLOPPY_DISK))
                     .on_hover_text("Write current options to the settings file")
                     .clicked()
                 {
                     self.save_settings();
                 }
-                if self.pending.is_some() {
-                    ui.spinner();
-                    ui.colored_label(TEXT_MUTED, "Working…");
-                } else {
-                    ui.colored_label(TEXT_OK, egui::RichText::new(format!("{}  Ready", ph::CHECK_CIRCLE)).strong());
-                }
             });
         });
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(10.0);
+        ui.add_space(16.0);
         egui::ScrollArea::vertical()
+            .id_salt(("page_scroll", title))
             .auto_shrink([false, false])
             .show(ui, |ui| match tab {
                 Tab::Decompile => self.ui_decompile(ui),
@@ -2104,61 +2109,95 @@ fn page_meta(tab: Tab) -> (&'static str, &'static str) {
 fn status_panel_ui(app: &mut App, ctx: &egui::Context) {
     egui::TopBottomPanel::bottom("activity_log")
         .resizable(true)
-        .default_height(96.0)
-        .min_height(70.0)
-        .frame(egui::Frame::none().fill(BG_PANEL).inner_margin(egui::Margin::same(10.0)))
+        .default_height(132.0)
+        .min_height(92.0)
+        .frame(
+            egui::Frame::none()
+                .fill(BG_PANEL)
+                .inner_margin(egui::Margin {
+                    left: 14.0,
+                    right: 14.0,
+                    top: 10.0,
+                    bottom: 12.0,
+                }),
+        )
         .show(ctx, |ui| {
+            // top divider with accent marker
+            let top_rect = egui::Rect::from_min_size(
+                egui::pos2(ui.max_rect().left() - 14.0, ui.max_rect().top() - 10.0),
+                egui::vec2(ui.max_rect().width() + 28.0, 1.0),
+            );
+            ui.painter().rect_filled(
+                top_rect,
+                egui::Rounding::ZERO,
+                egui::Color32::from_rgb(28, 39, 55),
+            );
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("{}  ACTIVITY LOG", ph::LIST_BULLETS))
-                        .size(11.0)
-                        .strong()
-                        .color(egui::Color32::from_rgb(112, 126, 150)),
+                let (icon_r, _) =
+                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                ui.painter().text(
+                    icon_r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    ph::TERMINAL_WINDOW,
+                    egui::FontId::new(15.0, egui::FontFamily::Name("icons".into())),
+                    ACCENT_HI,
                 );
+                let g = spaced_galley(ui, "ACTIVITY LOG", f_semi(10.2), TEXT_MUTED, 1.2);
+                ui.add(egui::Label::new(g).selectable(false));
                 if app.pending.is_some() {
-                    ui.spinner();
-                    ui.label("working…");
+                    ui.add_space(6.0);
+                    let sctx = ui.ctx().clone();
+                    rs_spinner(ui, &sctx, 14.0);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button(format!("{} Clear", ph::TRASH)).clicked() {
+                    if rs_small_button(ui, format!("{}  Clear", ph::TRASH)).clicked() {
                         app.status.clear();
                     }
-                    if ui
-                        .add_enabled(!app.status.is_empty(), egui::Button::new(format!("{} Copy", ph::COPY)).small())
-                        .clicked()
-                    {
+                    if rs_small_button_enabled(
+                        ui,
+                        format!("{}  Copy", ph::COPY),
+                        !app.status.is_empty(),
+                    ) {
                         ui.output_mut(|o| o.copied_text = app.status.clone());
                     }
                 });
             });
-            ui.separator();
+            ui.add_space(6.0);
             let text = if app.status.is_empty() {
-                "Ready. Use Browse… on any field or drop a file onto the window."
+                "Ready. Choose a workspace, browse for files or drop a file onto the window."
             } else {
                 &app.status
             };
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(text)
-                                .monospace()
-                                .size(12.0)
-                                .color(if text.starts_with("Error") {
-                                    TEXT_ERR
-                                } else {
-                                    TEXT_MAIN
-                                }),
-                        )
-                        .wrap(),
-                    );
-                });
+            let is_err = text.starts_with("Error");
+            let fill = egui::Frame::none()
+                .fill(BG_FIELD)
+                .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                .rounding(egui::Rounding::same(8.0))
+                .inner_margin(egui::Margin::symmetric(11.0, 8.0));
+            fill.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let h = ui.available_height().max(38.0);
+                ui.set_min_height(h);
+                egui::ScrollArea::vertical()
+                    .id_salt("log_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text)
+                                    .font(f_mono(11.7))
+                                    .color(if is_err { TEXT_ERR } else { TEXT_MAIN }),
+                            )
+                            .wrap(),
+                        );
+                    });
+            });
         });
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        sound::set_enabled(self.settings.ui_sounds);
         self.poll_pending(ctx);
         let dropped: Option<PathBuf> = ctx.input(|i| {
             i.raw
@@ -2167,14 +2206,20 @@ impl eframe::App for App {
                 .find_map(|f| f.path.clone())
         });
         if let Some(p) = dropped {
+            sound::play(Sfx::Select);
             self.apply_drop_path(&p, false);
         }
         self.sidebar_ui(ctx);
         status_panel_ui(self, ctx);
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG_APP).inner_margin(egui::Margin::same(16.0)))
+            .frame(egui::Frame::none().fill(BG_APP).inner_margin(egui::Margin {
+                left: 20.0,
+                right: 20.0,
+                top: 16.0,
+                bottom: 14.0,
+            }))
             .show(ctx, |ui| {
                 self.central_ui(ctx, ui);
             });
-            }
+    }
 }

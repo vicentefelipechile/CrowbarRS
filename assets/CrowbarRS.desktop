@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=CrowbarRS
+Comment=Source + GoldSrc asset toolkit
+Exec=/home/gmod/opencode-sandbox/CrowbarRS/target/release/CrowbarRS gui
+Icon=crowbars
+Terminal=false
+Categories=Development;Graphics;3DGraphics;
+StartupNotify=true
+StartupWMClass=CrowbarRS

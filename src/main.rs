@@ -1,3 +1,5 @@
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use crowbar_rs::{decompile, packages, render, tools, viewer};
@@ -596,6 +598,7 @@ fn run() -> Result<()> {
         None | Some(Command::Gui) => {
             #[cfg(feature = "gui")]
             {
+                crowbar_rs::gui::detach_terminal_if_needed();
                 crowbar_rs::gui::launch();
                 Ok(())
             }

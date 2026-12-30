@@ -39,4 +39,7 @@ pub mod vtx;
 pub mod vvd;
 
 #[cfg(feature = "gui")]
+pub mod sound;
+
+#[cfg(feature = "gui")]
 pub mod gui;

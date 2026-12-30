@@ -1,3 +1,4 @@
+use crate::sound::{self, Sfx};
 use crate::{decompile, packages, patch::PatchOptions, settings::Settings, tools};
 use eframe::egui;
 #[allow(unused_imports)]
@@ -6,17 +7,26 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
-const BG_APP: egui::Color32 = egui::Color32::from_rgb(21, 24, 30);
-const BG_PANEL: egui::Color32 = egui::Color32::from_rgb(25, 29, 37);
-const BG_CARD: egui::Color32 = egui::Color32::from_rgb(32, 37, 47);
-const BG_FIELD: egui::Color32 = egui::Color32::from_rgb(20, 23, 29);
-const BORDER: egui::Color32 = egui::Color32::from_rgb(55, 63, 78);
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(76, 141, 255);
-const ACCENT_DARK: egui::Color32 = egui::Color32::from_rgb(43, 88, 168);
-const TEXT_MAIN: egui::Color32 = egui::Color32::from_rgb(232, 238, 247);
-const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(148, 160, 180);
-const TEXT_OK: egui::Color32 = egui::Color32::from_rgb(112, 207, 151);
-const TEXT_ERR: egui::Color32 = egui::Color32::from_rgb(238, 120, 120);
+// CrowbarRS "Foundry" palette: deep graphite surfaces, molten crowbar
+// orange accent and a cold steel-cyan highlight.
+const BG_APP: egui::Color32 = egui::Color32::from_rgb(10, 14, 20);
+const BG_PANEL: egui::Color32 = egui::Color32::from_rgb(13, 18, 26);
+const BG_CARD: egui::Color32 = egui::Color32::from_rgb(19, 25, 35);
+const BG_CARD_TOP: egui::Color32 = egui::Color32::from_rgb(25, 33, 46);
+const BG_FIELD: egui::Color32 = egui::Color32::from_rgb(8, 12, 18);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(31, 42, 58);
+const BORDER_HI: egui::Color32 = egui::Color32::from_rgb(48, 65, 88);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(255, 122, 44);
+const ACCENT_HI: egui::Color32 = egui::Color32::from_rgb(255, 158, 88);
+const ACCENT_DIM: egui::Color32 = egui::Color32::from_rgb(66, 35, 17);
+const CYAN: egui::Color32 = egui::Color32::from_rgb(99, 214, 224);
+const TEXT_MAIN: egui::Color32 = egui::Color32::from_rgb(238, 243, 250);
+const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(140, 156, 178);
+const TEXT_DIM: egui::Color32 = egui::Color32::from_rgb(88, 102, 122);
+const TEXT_ERR: egui::Color32 = egui::Color32::from_rgb(255, 107, 120);
+const TEXT_WARN: egui::Color32 = egui::Color32::from_rgb(255, 200, 87);
+
+include!("gui_theme.rs");
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -147,6 +157,7 @@ struct App {
     view_activity: String,
     view_jigglebones: bool,
     view_anim_info: String,
+    icon_tex: Option<egui::TextureHandle>,
 }
 
 impl Default for App {
@@ -247,6 +258,7 @@ impl Default for App {
             view_activity: "walk".to_string(),
             view_jigglebones: true,
             view_anim_info: String::new(),
+            icon_tex: None,
         };
         if let Ok(p) = std::env::var("CROWBARRS_VIEW_SMD") {
             if !p.is_empty() {
@@ -273,6 +285,23 @@ impl Default for App {
 }
 
 impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut app = Self::default();
+        let image = decode_icon_image();
+        let handle = cc
+            .egui_ctx
+            .load_texture("crowbars-icon", image, egui::TextureOptions::LINEAR);
+        app.icon_tex = Some(handle);
+        sound::set_enabled(app.settings.ui_sounds);
+        app
+    }
+
+    fn finish_status(&mut self, msg: String) {
+        let failed = msg.starts_with("Error");
+        sound::play(if failed { Sfx::Error } else { Sfx::Done });
+        self.status = msg;
+    }
+
     fn run_async<F>(&mut self, ctx: &egui::Context, label: &str, work: F)
     where
         F: FnOnce() -> Result<String, String> + Send + 'static,
@@ -294,6 +323,8 @@ impl App {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(msg) => {
+                    let failed = msg.starts_with("Error");
+                    sound::play(if failed { Sfx::Error } else { Sfx::Done });
                     self.status = msg;
                     self.pending = None;
                 }
@@ -401,18 +432,17 @@ impl App {
         } else {
             PathBuf::from(&self.output)
         };
-        match decompile::decompile_model(&PathBuf::from(&self.input), &out) {
-            Ok(r) => {
-                self.status = format!(
-                    "Decompiled to {} ({} triangles, {} vertices, {} physics faces)",
-                    r.qc_path.display(),
-                    r.triangle_count,
-                    r.vertex_count,
-                    r.physics_faces
-                )
-            }
-            Err(e) => self.status = format!("Error: {:#}", e),
-        }
+        let msg = match decompile::decompile_model(&PathBuf::from(&self.input), &out) {
+            Ok(r) => format!(
+                "Decompiled to {} ({} triangles, {} vertices, {} physics faces)",
+                r.qc_path.display(),
+                r.triangle_count,
+                r.vertex_count,
+                r.physics_faces
+            ),
+            Err(e) => format!("Error: {:#}", e),
+        };
+        self.finish_status(msg);
     }
     fn run_info(&mut self) {
         let over: i32 = self.view_override_version.trim().parse().unwrap_or(0);
@@ -420,11 +450,12 @@ impl App {
         match decompile::model_info_with_override(&PathBuf::from(&self.input), over) {
             Ok(info) => {
                 self.info_text = info.clone();
-                self.status = info;
+                self.finish_status(info);
             }
             Err(e) => {
-                self.info_text = format!("Error: {:#}", e);
-                self.status = format!("Error: {:#}", e);
+                let msg = format!("Error: {:#}", e);
+                self.info_text = msg.clone();
+                self.finish_status(msg);
             }
         }
     }
@@ -450,10 +481,11 @@ impl App {
             packages::unpack_package_with(&input, &out, &opts)
                 .map(|n| format!("{} entries", n))
         };
-        self.status = match res {
+        let msg = match res {
             Ok(m) => format!("Unpacked: {}", m),
             Err(e) => format!("Error: {:#}", e),
         };
+        self.finish_status(msg);
     }
     fn run_pack(&mut self) {
         let input = PathBuf::from(&self.input);
@@ -499,10 +531,11 @@ impl App {
                 self.settings.pack_multi_vpk,
                 &popts,
             );
-            self.status = match res {
+            let msg = match res {
                 Ok(v) => format!("Packed {} child folder(s) into {}", v.len(), output.display()),
                 Err(e) => format!("Error: {:#}", e),
             };
+            self.finish_status(msg);
             return;
         }
         // PackOptionMultiFileVpk only applies to VPK outputs.
@@ -512,10 +545,11 @@ impl App {
             .unwrap_or(false);
         let multi = self.settings.pack_multi_vpk && out_is_vpk;
         let res = tools::pack_package_with_options(&input, &output, multi, &popts);
-        self.status = match res {
+        let msg = match res {
             Ok(n) => format!("Packed {} files to {}", n, output.display()),
             Err(e) => format!("Error: {:#}", e),
         };
+        self.finish_status(msg);
     }
     fn run_compile(&mut self, ctx: &egui::Context) {
         if self.pending.is_some() {
@@ -916,9 +950,9 @@ impl App {
                     ));
                 }
                 msg.push_str(&format!("{} model(s) patched", results.len()));
-                self.status = msg;
+                self.finish_status(msg);
             }
-            Err(e) => self.status = format!("Error: {:#}", e),
+            Err(e) => self.finish_status(format!("Error: {:#}", e)),
         }
     }
     fn run_edit_decompile(&mut self) {
@@ -963,11 +997,11 @@ fn draw_mesh_view(
     let pitch = *pitch;
     let zoom = *zoom;
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(18, 18, 22));
+    painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(6, 9, 14));
     painter.rect_stroke(
         rect,
-        4.0,
-        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(70, 70, 80)),
+        6.0,
+        egui::Stroke::new(1.0_f32, BORDER_HI),
     );
     let (sy, cy) = yaw.sin_cos();
     let (sp, cp) = pitch.sin_cos();
@@ -1054,6 +1088,65 @@ fn draw_mesh_view(
     let _ = resp;
 }
 
+fn decode_icon_rgba() -> (Vec<u8>, u32, u32) {
+    let bytes: &[u8] = include_bytes!("../assets/icon.png");
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = match decoder.read_info() {
+        Ok(r) => r,
+        Err(_) => return (vec![255, 122, 44, 255], 1, 1),
+    };
+    let size = match reader.output_buffer_size() {
+        Some(n) if n > 0 => n,
+        _ => return (vec![255, 122, 44, 255], 1, 1),
+    };
+    let mut buf = vec![0u8; size];
+    let info = match reader.next_frame(&mut buf) {
+        Ok(i) => i,
+        Err(_) => return (vec![255, 122, 44, 255], 1, 1),
+    };
+    let w = info.width;
+    let h = info.height;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => {
+            buf[..(w * h * 4) as usize].to_vec()
+        }
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for chunk in buf[..(w * h * 3) as usize].chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        _ => vec![255, 122, 44, 255],
+    };
+    if rgba.len() == (w * h * 4) as usize {
+        (rgba, w, h)
+    } else {
+        (vec![255, 122, 44, 255], 1, 1)
+    }
+}
+
+fn decode_icon_image() -> egui::ColorImage {
+    let (rgba, w, h) = decode_icon_rgba();
+    let pixels: Vec<egui::Color32> = rgba
+        .chunks_exact(4)
+        .map(|p| egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
+        .collect();
+    egui::ColorImage {
+        size: [w as usize, h as usize],
+        pixels,
+    }
+}
+
+fn window_icon_data() -> egui::IconData {
+    let (rgba, w, h) = decode_icon_rgba();
+    egui::IconData {
+        rgba,
+        width: w,
+        height: h,
+    }
+}
+
 impl App {
     fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
@@ -1131,77 +1224,216 @@ impl App {
 
 include!("gui_pages.rs");
 
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    fonts.font_data.insert(
+        "inter-regular".to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/inter-regular.ttf")),
+    );
+    fonts.font_data.insert(
+        "inter-medium".to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/inter-medium.ttf")),
+    );
+    fonts.font_data.insert(
+        "inter-semibold".to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/inter-semibold.ttf")),
+    );
+    fonts.font_data.insert(
+        "inter-bold".to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/inter-bold.ttf")),
+    );
+    fonts.font_data.insert(
+        "crowbar-mono".to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/DejaVuSansMono.ttf")),
+    );
+    let fam = |primary: &str, fallback: &str| -> Vec<String> {
+        vec![
+            primary.to_owned(),
+            fallback.to_owned(),
+            "phosphor".to_owned(),
+        ]
+    };
+    // Dedicated icon family: Phosphor glyphs live in the Private Use Area and
+    // some text fonts also ship PUA symbols, so icon runs are laid out with
+    // this family explicitly instead of relying on fallback order.
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("icons".into()), vec!["phosphor".to_owned()]);
+    fonts
+        .families
+        .insert(egui::FontFamily::Proportional, fam("inter-regular", "inter-medium"));
+    fonts
+        .families
+        .insert(egui::FontFamily::Monospace, fam("crowbar-mono", "inter-regular"));
+    fonts.families.insert(
+        egui::FontFamily::Name("medium".into()),
+        fam("inter-medium", "inter-regular"),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("semibold".into()),
+        fam("inter-semibold", "inter-medium"),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("bold".into()),
+        fam("inter-bold", "inter-semibold"),
+    );
+    ctx.set_fonts(fonts);
+}
+
 fn apply_theme(ctx: &egui::Context) {
+    install_fonts(ctx);
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+    style.text_styles = [
+        (
+            egui::TextStyle::Heading,
+            egui::FontId::new(24.0, egui::FontFamily::Name("bold".into())),
+        ),
+        (egui::TextStyle::Body, f_reg(13.5)),
+        (egui::TextStyle::Button, f_med(13.0)),
+        (egui::TextStyle::Small, f_reg(11.5)),
+        (egui::TextStyle::Monospace, f_mono(12.0)),
+    ]
+    .into();
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    style.spacing.interact_size = egui::vec2(34.0, 24.0);
+    style.spacing.interact_size = egui::vec2(34.0, 26.0);
+    style.spacing.indent = 16.0;
+    style.spacing.scroll = egui::style::ScrollStyle::floating();
+    style.spacing.scroll.bar_width = 7.0;
+    style.spacing.scroll.floating_width = 4.0;
+    style.spacing.scroll.floating_allocated_width = 4.0;
+    style.spacing.scroll.bar_inner_margin = 4.0;
+    style.spacing.scroll.handle_min_length = 28.0;
+    style.spacing.scroll.dormant_background_opacity = 0.0;
+    style.spacing.scroll.active_background_opacity = 0.15;
+    style.spacing.scroll.interact_background_opacity = 0.45;
+    style.spacing.scroll.foreground_color = false;
+    style.spacing.scroll.dormant_handle_opacity = 0.35;
+    style.spacing.scroll.active_handle_opacity = 0.75;
+    style.spacing.scroll.interact_handle_opacity = 1.0;
     let v = &mut style.visuals;
+    *v = egui::Visuals::dark();
+    v.override_text_color = None;
     v.dark_mode = true;
     v.panel_fill = BG_APP;
-    v.window_fill = BG_PANEL;
-    v.window_stroke = egui::Stroke::new(1.0_f32, BORDER);
-    v.window_rounding = egui::Rounding::same(8.0);
+    v.window_fill = BG_CARD;
+    v.window_stroke = egui::Stroke::new(1.0_f32, BORDER_HI);
+    v.window_rounding = egui::Rounding::same(10.0);
+    v.menu_rounding = egui::Rounding::same(8.0);
+    v.window_shadow = egui::epaint::Shadow {
+        offset: egui::vec2(0.0, 12.0),
+        blur: 28.0,
+        spread: 0.0,
+        color: egui::Color32::from_black_alpha(150),
+    };
+    v.popup_shadow = egui::epaint::Shadow {
+        offset: egui::vec2(0.0, 8.0),
+        blur: 22.0,
+        spread: 0.0,
+        color: egui::Color32::from_black_alpha(150),
+    };
     v.extreme_bg_color = BG_FIELD;
     v.faint_bg_color = BG_CARD;
     v.code_bg_color = BG_FIELD;
-    v.selection.bg_fill = ACCENT_DARK;
+    v.selection.bg_fill = ACCENT_DIM;
     v.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
-    v.hyperlink_color = ACCENT;
+    v.hyperlink_color = CYAN;
+    v.warn_fg_color = TEXT_WARN;
+    v.error_fg_color = TEXT_ERR;
+    v.text_cursor.stroke = egui::Stroke::new(2.0_f32, ACCENT);
+    v.text_cursor.preview = false;
+    v.button_frame = true;
+    v.collapsing_header_frame = false;
+    v.indent_has_left_vline = false;
     v.widgets.noninteractive.bg_fill = BG_CARD;
+    v.widgets.noninteractive.weak_bg_fill = BG_CARD;
     v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
     v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_MUTED);
-    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(42, 48, 60);
-    v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(37, 43, 54);
+    v.widgets.noninteractive.rounding = egui::Rounding::same(6.0);
+    v.widgets.inactive.bg_fill = BORDER_HI;
+    v.widgets.inactive.weak_bg_fill = BG_CARD_TOP;
     v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
     v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_MAIN);
-    v.widgets.inactive.rounding = egui::Rounding::same(5.0);
-    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(54, 64, 82);
-    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(48, 58, 76);
+    v.widgets.inactive.rounding = egui::Rounding::same(6.0);
+    v.widgets.hovered.bg_fill = ACCENT;
+    v.widgets.hovered.weak_bg_fill = BG_CARD_TOP;
     v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
     v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
-    v.widgets.hovered.rounding = egui::Rounding::same(5.0);
+    v.widgets.hovered.rounding = egui::Rounding::same(6.0);
     v.widgets.active.bg_fill = ACCENT;
-    v.widgets.active.weak_bg_fill = ACCENT;
-    v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+    v.widgets.active.weak_bg_fill = ACCENT_DIM;
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_HI);
     v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
-    v.widgets.active.rounding = egui::Rounding::same(5.0);
-    v.widgets.open.bg_fill = ACCENT_DARK;
-    v.widgets.open.weak_bg_fill = ACCENT_DARK;
+    v.widgets.active.rounding = egui::Rounding::same(6.0);
+    v.widgets.open.bg_fill = ACCENT_DIM;
+    v.widgets.open.weak_bg_fill = ACCENT_DIM;
+    v.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
     v.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
-    v.widgets.open.rounding = egui::Rounding::same(5.0);
-    for w in [
-        &mut v.widgets.noninteractive,
-        &mut v.widgets.inactive,
-        &mut v.widgets.hovered,
-        &mut v.widgets.active,
-        &mut v.widgets.open,
-    ] {
-        w.bg_stroke.width = 1.0;
-    }
+    v.widgets.open.rounding = egui::Rounding::same(6.0);
     ctx.set_style(style);
 }
+
+/// If the GUI was started from a terminal, re-launch it detached from the
+/// controlling terminal so closing the terminal (or the terminal window that
+/// some file managers open) does not leave a console stuck behind the app.
+#[cfg(unix)]
+pub fn detach_terminal_if_needed() {
+    use std::io::IsTerminal;
+    if std::env::var_os("CROWBARRS_DETACHED").is_some()
+        || std::env::var_os("CROWBARRS_ATTACH").is_some()
+    {
+        return;
+    }
+    if !(std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal())
+    {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("gui");
+    cmd.env("CROWBARRS_DETACHED", "1");
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::null());
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            extern "C" {
+                fn setsid() -> i32;
+            }
+            setsid();
+            Ok(())
+        });
+    }
+    if cmd.spawn().is_ok() {
+        std::process::exit(0);
+    }
+}
+
+#[cfg(not(unix))]
+pub fn detach_terminal_if_needed() {}
 
 pub fn launch() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([1024.0, 680.0])
-            .with_title(format!("CrowbarRS {}", env!("CARGO_PKG_VERSION"))),
+            .with_inner_size([1380.0, 880.0])
+            .with_min_inner_size([1060.0, 700.0])
+            .with_title(format!("CrowbarRS {}", env!("CARGO_PKG_VERSION")))
+            .with_app_id("CrowbarRS")
+            .with_icon(window_icon_data()),
         ..Default::default()
     };
     let _ = eframe::run_native(
         "CrowbarRS",
         options,
         Box::new(|cc| {
-            let mut fonts = egui::FontDefinitions::default();
-            egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
-            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                family.push("phosphor".into());
-            }
-            cc.egui_ctx.set_fonts(fonts);
             apply_theme(&cc.egui_ctx);
-            Ok(Box::<App>::default())
+            Ok(Box::new(App::new(cc)))
         }),
     );
 }

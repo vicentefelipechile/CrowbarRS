@@ -147,6 +147,7 @@ pub struct Settings {
     pub opt_open_compile_qc: bool,
     pub opt_open_compile_folder: bool,
     pub opt_open_compile_folder_recursive: bool,
+    pub ui_sounds: bool,
 }
 
 impl Default for Settings {
@@ -254,6 +255,7 @@ impl Default for Settings {
             opt_open_compile_qc: true,
             opt_open_compile_folder: true,
             opt_open_compile_folder_recursive: true,
+            ui_sounds: true,
         }
     }
 }
@@ -421,6 +423,8 @@ pub fn load_settings() -> Settings {
             s.decompile_output_subfolder_name = v.to_string();
         } else if let Some(v) = line.strip_prefix("decompileoutputworkpath=") {
             s.decompile_output_work_path = v.to_string();
+        } else if let Some(v) = line.strip_prefix("uisounds=") {
+            s.ui_sounds = parse_bool(v.trim());
         } else if let Some(v) = line.strip_prefix("compileoutputoption=") {
             s.compile_output_option = v.to_string();
         } else if let Some(v) = line.strip_prefix("compileoutputsubfolder=") {
@@ -653,6 +657,7 @@ pub fn save_settings(s: &Settings) -> Result<()> {
         if s.compile_recursive { 1 } else { 0 }
     ));
     out.push_str(&format!("lastqc={}\n", s.last_qc.replace('\n', " ")));
+    out.push_str(&format!("uisounds={}\n", if s.ui_sounds { 1 } else { 0 }));
     for g in &s.setups {
         let clean = |t: &str| t.replace(['|', '\n'], " ");
         out.push_str(&format!(
