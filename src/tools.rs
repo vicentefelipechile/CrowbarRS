@@ -411,12 +411,19 @@ pub fn compile_folder_with_options(
     }
     let mut qcs = Vec::new();
     walk(folder, recursive, &mut qcs)?;
-    let mut results = Vec::new();
-    for qc in qcs {
-        let od = crate::settings::resolve_compile_output(&qc, out_dir, game, settings);
-        let outcome =
-            compile_qc_with_options(&qc, game, Some(&od), studiomdl, extra, opts)?;
-        results.push((qc, outcome));
+    let outcomes = crate::packages::parallel_for(qcs.len(), |i| {
+        let qc = &qcs[i];
+        let od = crate::settings::resolve_compile_output(qc, out_dir, game, settings);
+        compile_qc_with_options(qc, game, Some(&od), studiomdl, extra, opts)
+            .map(|outcome| (qc.clone(), outcome))
+            .map_err(|e| format!("{}: {:#}", qc.display(), e))
+    });
+    let mut results = Vec::with_capacity(outcomes.len());
+    for res in outcomes {
+        match res {
+            Ok(pair) => results.push(pair),
+            Err(e) => bail!("{}", e),
+        }
     }
     Ok(results)
 }

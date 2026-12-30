@@ -1,8 +1,88 @@
 use crate::reader::{crc32, Reader};
 use anyhow::{bail, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+
+/// Detailed result of unpacking one or more packages.
+#[derive(Debug, Clone, Default)]
+pub struct UnpackReport {
+    pub packages: usize,
+    pub files: usize,
+    pub bytes: u64,
+    /// (relative path inside the package, size in bytes)
+    pub entries: Vec<(String, u64)>,
+    pub errors: Vec<String>,
+    /// (package path, files extracted, bytes extracted)
+    pub package_runs: Vec<(String, usize, u64)>,
+}
+
+impl UnpackReport {
+    fn add_entry(&mut self, rel: &str, bytes: u64) {
+        self.entries.push((rel.to_string(), bytes));
+        self.files += 1;
+        self.bytes += bytes;
+    }
+
+    fn merge(&mut self, other: UnpackReport) {
+        self.packages += other.packages;
+        self.files += other.files;
+        self.bytes += other.bytes;
+        self.entries.extend(other.entries);
+        self.errors.extend(other.errors);
+        self.package_runs.extend(other.package_runs);
+    }
+}
+
+/// Number of worker threads used for CPU/IO parallel folder operations.
+pub fn unpack_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Run `f(0..n)` across a small worker pool, preserving input order.
+pub(crate) fn parallel_for<T, F>(n: usize, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+{
+    if n == 0 {
+        return Vec::new();
+    }
+    let threads = unpack_worker_count().min(n).max(1);
+    if threads <= 1 {
+        return (0..n).map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let tx = tx.clone();
+            let next = &next;
+            let f = &f;
+            scope.spawn(move || loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                if tx.send((i, f(i))).is_err() {
+                    break;
+                }
+            });
+        }
+    });
+    drop(tx);
+    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    for (i, value) in rx {
+        slots[i] = Some(value);
+    }
+    slots
+        .into_iter()
+        .map(|s| s.expect("parallel_for worker result missing"))
+        .collect()
+}
 
 /// Package unpack options matching Crowbar++ AppSettings:
 /// UnpackFolderForEachPackageIsChecked (unpack into a subfolder named
@@ -111,14 +191,14 @@ fn append_unpack_log(out_dir: &Path, line: &str, opts: &UnpackOptions) {
 // (fileNumber u32, path cstr, size i64, crc u32) ended by 0, then raw data.
 
 pub fn gma_unpack(gma_path: &Path, out_dir: &Path) -> Result<usize> {
-    gma_unpack_opts(gma_path, out_dir, &UnpackOptions::default())
+    gma_unpack_opts(gma_path, out_dir, &UnpackOptions::default()).map(|r| r.files)
 }
 
 fn gma_unpack_opts(
     gma_path: &Path,
     out_dir: &Path,
     opts: &UnpackOptions,
-) -> Result<usize> {
+) -> Result<UnpackReport> {
     let data = std::fs::read(gma_path)?;
     let mut r = Reader::new(&data);
     let id = String::from_utf8_lossy(r.bytes(4)?).into_owned();
@@ -144,19 +224,52 @@ fn gma_unpack_opts(
         let _crc = r.u32()?;
         entries.push((path, size));
     }
+    // Resolve every payload slice first, then write files across all cores.
+    let mut jobs: Vec<(String, PathBuf, usize, usize)> = Vec::with_capacity(entries.len());
+    let mut cursor = r.pos;
+    for (path, size) in entries {
+        let start = cursor;
+        let end = start
+            .checked_add(size as usize)
+            .ok_or_else(|| anyhow::anyhow!("GMA entry size overflow"))?;
+        if end > data.len() {
+            bail!("unexpected end of GMA data while reading {}", path);
+        }
+        cursor = end;
+        let out_path = package_dest_path(gma_path, out_dir, &path, opts);
+        jobs.push((path, out_path, start, end));
+    }
     std::fs::create_dir_all(out_dir)?;
     init_unpack_log(out_dir, gma_path, opts)?;
-    let count = entries.len();
-    for (path, size) in entries {
-        let bytes = r.bytes(size as usize)?;
-        let out_path = package_dest_path(gma_path, out_dir, &path, opts);
+    let data_ref: &[u8] = &data;
+    let written = parallel_for(jobs.len(), |i| {
+        let (rel, out_path, start, end) = &jobs[i];
         if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return Err(format!("{}: {}", rel, e));
+            }
         }
-        std::fs::write(&out_path, bytes)?;
-        append_unpack_log(out_dir, &path.replace('\\', "/"), opts);
+        match std::fs::write(out_path, &data_ref[*start..*end]) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(format!("{}: {}", rel, e)),
+        }
+    });
+    let mut report = UnpackReport {
+        packages: 1,
+        ..Default::default()
+    };
+    for (i, res) in written.into_iter().enumerate() {
+        let (rel, _, start, end) = &jobs[i];
+        match res {
+            Ok(()) => {
+                let norm = rel.replace('\\', "/");
+                append_unpack_log(out_dir, &norm, opts);
+                report.add_entry(&norm, (end - start) as u64);
+            }
+            Err(e) => report.errors.push(e),
+        }
     }
-    Ok(count)
+    Ok(report)
 }
 
 pub fn gma_pack(folder: &Path, out_path: &Path) -> Result<usize> {
@@ -318,7 +431,7 @@ fn sibling_archive_path(dir_file: &Path, index: u16) -> PathBuf {
 }
 
 pub fn vpk_unpack(vpk_path: &Path, out_dir: &Path) -> Result<usize> {
-    vpk_unpack_opts(vpk_path, out_dir, &UnpackOptions::default())
+    vpk_unpack_opts(vpk_path, out_dir, &UnpackOptions::default()).map(|r| r.files)
 }
 
 /// Read one file from a Valve VPK (or FPX) directory file without
@@ -408,7 +521,7 @@ fn vpk_unpack_opts(
     vpk_path: &Path,
     out_dir: &Path,
     opts: &UnpackOptions,
-) -> Result<usize> {
+) -> Result<UnpackReport> {
     let data = std::fs::read(vpk_path)?;
     if data.len() < 4 {
         bail!("file too small");
@@ -474,42 +587,77 @@ fn vpk_unpack_opts(
     }
     std::fs::create_dir_all(out_dir)?;
     init_unpack_log(out_dir, vpk_path, opts)?;
-    let mut written = 0usize;
+    // Read each sibling archive once instead of once per entry.
+    let mut siblings: HashMap<u16, Vec<u8>> = HashMap::new();
     for e in &entries {
+        if e.length > 0 && e.archive_index != 0x7FFF {
+            siblings.entry(e.archive_index).or_insert_with(|| {
+                let sib = sibling_archive_path(vpk_path, e.archive_index);
+                std::fs::read(&sib).unwrap_or_default()
+            });
+        }
+    }
+    let jobs: Vec<(String, PathBuf)> = entries
+        .iter()
+        .map(|e| {
+            let rel = if e.path == " " {
+                format!("{}.{}", e.name, e.ext)
+            } else {
+                format!("{}/{}.{}", e.path, e.name, e.ext)
+            };
+            let outp = package_dest_path(vpk_path, out_dir, &rel, opts);
+            (rel, outp)
+        })
+        .collect();
+    let data_ref: &[u8] = &data;
+    let written = parallel_for(entries.len(), |i| {
+        let e = &entries[i];
+        let (rel, outp) = &jobs[i];
         let mut content = e.preload.clone();
         if e.length > 0 {
-            let owned: Vec<u8> = if e.archive_index == 0x7FFF {
+            let owned: &[u8] = if e.archive_index == 0x7FFF {
                 let start = data_base + e.offset as usize;
-                data.get(start..start + e.length as usize)
-                    .unwrap_or(&[])
-                    .to_vec()
-            } else {
-                // sibling archive _NNN.vpk / _NNN.fpx
-                let sib = sibling_archive_path(vpk_path, e.archive_index);
-                let sib_data = std::fs::read(&sib).unwrap_or_default();
-                let start = e.offset as usize;
-                sib_data
+                data_ref
                     .get(start..start + e.length as usize)
                     .unwrap_or(&[])
-                    .to_vec()
+            } else {
+                let empty: &[u8] = &[];
+                siblings
+                    .get(&e.archive_index)
+                    .map(|sib| {
+                        let start = e.offset as usize;
+                        sib.get(start..start + e.length as usize).unwrap_or(&[])
+                    })
+                    .unwrap_or(empty)
             };
-            content.extend_from_slice(&owned);
+            content.extend_from_slice(owned);
         }
-        let rel = if e.path == " " {
-            format!("{}.{}", e.name, e.ext)
-        } else {
-            format!("{}/{}.{}", e.path, e.name, e.ext)
-        };
-        let outp = package_dest_path(vpk_path, out_dir, &rel, opts);
         if let Some(p) = outp.parent() {
-            std::fs::create_dir_all(p)?;
+            if let Err(err) = std::fs::create_dir_all(p) {
+                return Err(format!("{}: {}", rel, err));
+            }
         }
-        std::fs::write(&outp, &content)?;
-        append_unpack_log(out_dir, &rel, opts);
-        written += 1;
-        let _ = e.crc;
+        match std::fs::write(outp, &content) {
+            Ok(()) => Ok(content.len() as u64),
+            Err(err) => Err(format!("{}: {}", rel, err)),
+        }
+    });
+    let _ = entries.first().map(|e| e.crc);
+    let mut report = UnpackReport {
+        packages: 1,
+        ..Default::default()
+    };
+    for (i, res) in written.into_iter().enumerate() {
+        let rel = &jobs[i].0;
+        match res {
+            Ok(n) => {
+                append_unpack_log(out_dir, rel, opts);
+                report.add_entry(rel, n);
+            }
+            Err(e) => report.errors.push(e),
+        }
     }
-    Ok(written)
+    Ok(report)
 }
 
 /// Parse a Titanfall VPK 2.3 directory file and unpack every entry.
@@ -529,7 +677,7 @@ fn tf_vpk_unpack(
     dir_len: usize,
     out_dir: &Path,
     opts: &UnpackOptions,
-) -> Result<usize> {
+) -> Result<UnpackReport> {
     let _ = dir_len;
     let mut r = Reader::new(data);
     r.seek(dir_offset);
@@ -604,17 +752,25 @@ fn tf_vpk_unpack(
 
     std::fs::create_dir_all(out_dir)?;
     init_unpack_log(out_dir, dir_path, opts)?;
-    let mut written = 0usize;
+    let mut report = UnpackReport {
+        packages: 1,
+        ..Default::default()
+    };
+    let mut sibling_cache: HashMap<u16, Vec<u8>> = HashMap::new();
     for e in &entries {
         let mut content = e.preload.clone();
         // Data source: the directory file itself for archiveIndex
         // 0x7FFF, else the sibling `{base}_{NNN}.vpk`.
-        let data_file: Vec<u8> = if e.archive_index == 0x7FFF {
-            data.to_vec()
-        } else {
+        if e.archive_index != 0x7FFF && !sibling_cache.contains_key(&e.archive_index) {
             let sib = tf_archive_path(dir_path, e.archive_index);
-            std::fs::read(&sib)
-                .map_err(|err| anyhow::anyhow!("missing VPK archive {}: {}", sib.display(), err))?
+            let bytes = std::fs::read(&sib)
+                .map_err(|err| anyhow::anyhow!("missing VPK archive {}: {}", sib.display(), err))?;
+            sibling_cache.insert(e.archive_index, bytes);
+        }
+        let data_file: &[u8] = if e.archive_index == 0x7FFF {
+            data
+        } else {
+            sibling_cache.get(&e.archive_index).map(|v| v.as_slice()).unwrap_or(&[])
         };
         for b in &e.blocks {
             let start = b.offset as usize;
@@ -645,9 +801,9 @@ fn tf_vpk_unpack(
         }
         std::fs::write(&outp, &content)?;
         append_unpack_log(out_dir, &e.rel, opts);
-        written += 1;
+        report.add_entry(&e.rel, content.len() as u64);
     }
-    Ok(written)
+    Ok(report)
 }
 
 /// Sibling archive path for a Titanfall VPK directory file:
@@ -823,7 +979,7 @@ fn vtmb_unpack(
     vpk_path: &Path,
     out_dir: &Path,
     opts: &UnpackOptions,
-) -> Result<usize> {
+) -> Result<UnpackReport> {
     let data = std::fs::read(vpk_path)?;
     if data.len() < 9 || data[data.len() - 1] != 0 {
         bail!("not a VPK/FPX/VTMB archive");
@@ -836,7 +992,10 @@ fn vtmb_unpack(
     }
     let mut r = Reader::new(&data);
     r.seek(dir_off);
-    let mut written = 0usize;
+    let mut report = UnpackReport {
+        packages: 1,
+        ..Default::default()
+    };
     std::fs::create_dir_all(out_dir)?;
     init_unpack_log(out_dir, vpk_path, opts)?;
     for _ in 0..entry_count {
@@ -856,7 +1015,7 @@ fn vtmb_unpack(
         }
         std::fs::write(&outp, bytes)?;
         append_unpack_log(out_dir, &name, opts);
-        written += 1;
+        report.add_entry(&name, bytes.len() as u64);
     }
     if r.pos != footer {
         bail!(
@@ -865,7 +1024,7 @@ fn vtmb_unpack(
             footer
         );
     }
-    Ok(written)
+    Ok(report)
 }
 
 // ---------------- APK (Fairy Tale Busters) ----------------
@@ -877,14 +1036,14 @@ fn vtmb_unpack(
 const APK_ID: u32 = 9047;
 
 pub fn apk_unpack(apk_path: &Path, out_dir: &Path) -> Result<usize> {
-    apk_unpack_opts(apk_path, out_dir, &UnpackOptions::default())
+    apk_unpack_opts(apk_path, out_dir, &UnpackOptions::default()).map(|r| r.files)
 }
 
 fn apk_unpack_opts(
     apk_path: &Path,
     out_dir: &Path,
     opts: &UnpackOptions,
-) -> Result<usize> {
+) -> Result<UnpackReport> {
     let data = std::fs::read(apk_path)?;
     let mut r = Reader::new(&data);
     let id = r.u32()?;
@@ -900,7 +1059,10 @@ fn apk_unpack_opts(
     r.seek(dir_off);
     std::fs::create_dir_all(out_dir)?;
     init_unpack_log(out_dir, apk_path, opts)?;
-    let mut written = 0usize;
+    let mut report = UnpackReport {
+        packages: 1,
+        ..Default::default()
+    };
     for _ in 0..file_count {
         let _name_size = r.u32()?;
         let name = r.cstr().replace('\\', "/");
@@ -915,9 +1077,9 @@ fn apk_unpack_opts(
         }
         std::fs::write(&outp, bytes)?;
         append_unpack_log(out_dir, &name, opts);
-        written += 1;
+        report.add_entry(&name, bytes.len() as u64);
     }
-    Ok(written)
+    Ok(report)
 }
 
 pub fn apk_pack(folder: &Path, out_path: &Path) -> Result<usize> {
@@ -978,11 +1140,18 @@ pub fn apk_pack(folder: &Path, out_path: &Path) -> Result<usize> {
 
 // ---------------- HFS (HfsFile) ----------------
 
-fn hfs_unpack_opts(input: &Path, out_dir: &Path, opts: &UnpackOptions) -> Result<usize> {
+fn hfs_unpack_opts(
+    input: &Path,
+    out_dir: &Path,
+    opts: &UnpackOptions,
+) -> Result<UnpackReport> {
     let data = std::fs::read(input)?;
     let entries = crate::hfs::parse_hfs(&data)?;
     init_unpack_log(out_dir, input, opts)?;
-    let mut count = 0usize;
+    let mut report = UnpackReport {
+        packages: 1,
+        ..Default::default()
+    };
     for e in &entries {
         let rel = e.display_name.replace('\\', "/");
         let rel = rel.trim_start_matches('/');
@@ -1000,9 +1169,9 @@ fn hfs_unpack_opts(input: &Path, out_dir: &Path, opts: &UnpackOptions) -> Result
         }
         std::fs::write(&dest, &data[start..end])?;
         append_unpack_log(out_dir, &format!("Unpacked \"{}\"", rel), opts);
-        count += 1;
+        report.add_entry(rel, (end - start) as u64);
     }
-    Ok(count)
+    Ok(report)
 }
 
 // ---------------- Unified dispatch (Crowbar++ SourcePackage) ----------------
@@ -1027,6 +1196,15 @@ pub fn unpack_package_with(
     out_dir: &Path,
     opts: &UnpackOptions,
 ) -> Result<usize> {
+    unpack_package_report_with(input, out_dir, opts).map(|r| r.files)
+}
+
+/// Unpack a single package and return a detailed report.
+pub fn unpack_package_report_with(
+    input: &Path,
+    out_dir: &Path,
+    opts: &UnpackOptions,
+) -> Result<UnpackReport> {
     match ext_lower(input).as_str() {
         "gma" => gma_unpack_opts(input, out_dir, opts),
         "apk" => apk_unpack_opts(input, out_dir, opts),
@@ -1109,6 +1287,18 @@ pub fn unpack_folder(
     recursive: bool,
     opts: &UnpackOptions,
 ) -> Result<(usize, usize)> {
+    let report = unpack_folder_report(folder, out_dir, recursive, opts)?;
+    Ok((report.packages, report.files))
+}
+
+/// Unpack every package in a folder in parallel across CPU cores and
+/// return the aggregated report.
+pub fn unpack_folder_report(
+    folder: &Path,
+    out_dir: &Path,
+    recursive: bool,
+    opts: &UnpackOptions,
+) -> Result<UnpackReport> {
     if !folder.is_dir() {
         bail!("unpack folder does not exist: {}", folder.display());
     }
@@ -1127,6 +1317,9 @@ pub fn unpack_folder(
         packages.push(c);
     }
     let mut pkg_opts = opts.clone();
+    // Workers do not touch unpack-log.txt; the folder driver writes it
+    // sequentially in package order after all extractions finish.
+    pkg_opts.log_file = false;
     if opts.log_file {
         std::fs::create_dir_all(out_dir)?;
         let mut f = if opts.append_log {
@@ -1143,30 +1336,53 @@ pub fn unpack_folder(
             folder.display(),
             out_dir.display()
         )?;
-        pkg_opts.append_log = true;
     }
-    let mut total_files = 0usize;
-    let mut total_pkgs = 0usize;
-    for pkg in &packages {
-        match unpack_package_with(pkg, out_dir, &pkg_opts) {
-            Ok(n) => {
-                total_files += n;
-                total_pkgs += 1;
+    let results = parallel_for(packages.len(), |i| {
+        unpack_package_report_with(&packages[i], out_dir, &pkg_opts)
+            .map_err(|e| format!("{:#}", e))
+    });
+    let mut report = UnpackReport::default();
+    for (i, res) in results.into_iter().enumerate() {
+        let pkg = &packages[i];
+        match res {
+            Ok(mut rep) => {
+                if opts.log_file {
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(out_dir.join("unpack-log.txt"))
+                    {
+                        let _ = writeln!(
+                            f,
+                            "Unpacking from \"{}\" to \"{}\" ...",
+                            pkg.display(),
+                            out_dir.display()
+                        );
+                        for (rel, _) in &rep.entries {
+                            let _ = writeln!(f, "{}", rel);
+                        }
+                    }
+                }
+                report.package_runs.push((
+                    pkg.display().to_string(),
+                    rep.files,
+                    rep.bytes,
+                ));
+                rep.packages = 1;
+                report.merge(rep);
             }
             Err(e) => {
                 // Folder modes skip packages that fail to parse (the ++
                 // logs the error and continues with the next package).
+                let msg = format!("{}: {}", pkg.display(), e);
                 if opts.log_file {
-                    append_unpack_log(
-                        out_dir,
-                        &format!("ERROR: {}: {:#}", pkg.display(), e),
-                        opts,
-                    );
+                    append_unpack_log(out_dir, &format!("ERROR: {}", msg), opts);
                 }
+                report.errors.push(msg);
             }
         }
     }
-    Ok((total_pkgs, total_files))
+    Ok(report)
 }
 
 /// List the internal file paths of a VPK/FPX/Titanfall-VPK/VTMB-VPK

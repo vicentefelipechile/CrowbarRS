@@ -45,6 +45,39 @@ enum Tab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LogLevel {
+    Info,
+    Ok,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    fn tag(self) -> &'static str {
+        match self {
+            LogLevel::Info => "INFO",
+            LogLevel::Ok => "OK",
+            LogLevel::Warn => "WARN",
+            LogLevel::Error => "ERROR",
+        }
+    }
+    fn color(self) -> egui::Color32 {
+        match self {
+            LogLevel::Info => TEXT_MUTED,
+            LogLevel::Ok => egui::Color32::from_rgb(91, 227, 160),
+            LogLevel::Warn => TEXT_WARN,
+            LogLevel::Error => TEXT_ERR,
+        }
+    }
+}
+
+struct LogEntry {
+    time: String,
+    level: LogLevel,
+    text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PathTarget {
     Input,
     InputFolder,
@@ -137,7 +170,7 @@ struct App {
     patch_hb_min: String,
     patch_hb_max: String,
     settings: Settings,
-    status: String,
+    log: Vec<LogEntry>,
     pending: Option<Receiver<String>>,
     info_text: String,
     edit_preview: String,
@@ -239,13 +272,13 @@ impl Default for App {
             patch_hb_min: String::new(),
             patch_hb_max: String::new(),
             settings,
-            status: String::new(),
+            log: Vec::new(),
             pending: None,
             info_text: String::new(),
             edit_preview: String::new(),
             view_smd: String::new(),
             view_mesh: None,
-            view_yaw: 0.6,
+            view_yaw: 2.4,
             view_pitch: 0.35,
             view_zoom: 1.0,
             view_anim: String::new(),
@@ -296,10 +329,69 @@ impl App {
         app
     }
 
+    fn now_hms() -> String {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!(
+            "{:02}:{:02}:{:02}",
+            (secs / 3600) % 24,
+            (secs / 60) % 60,
+            secs % 60
+        )
+    }
+
+    fn log_entry(&mut self, level: LogLevel, text: impl Into<String>) {
+        let text = text.into();
+        let time = Self::now_hms();
+        for line in text.lines() {
+            let line = line.trim_end();
+            if line.is_empty() {
+                continue;
+            }
+            self.log.push(LogEntry {
+                time: time.clone(),
+                level,
+                text: line.to_string(),
+            });
+        }
+        if self.log.len() > 5000 {
+            let extra = self.log.len() - 5000;
+            self.log.drain(0..extra);
+        }
+    }
+
+    fn log_info(&mut self, msg: impl Into<String>) {
+        self.log_entry(LogLevel::Info, msg);
+    }
+    fn log_ok(&mut self, msg: impl Into<String>) {
+        self.log_entry(LogLevel::Ok, msg);
+    }
+    fn log_warn(&mut self, msg: impl Into<String>) {
+        self.log_entry(LogLevel::Warn, msg);
+    }
+    fn log_error(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        sound::play(Sfx::Error);
+        self.log_entry(LogLevel::Error, msg);
+    }
+
     fn finish_status(&mut self, msg: String) {
-        let failed = msg.starts_with("Error");
+        let lines: Vec<&str> = msg.lines().collect();
+        let failed = msg.starts_with("Error")
+            || lines.iter().any(|l| l.starts_with("Error:"));
         sound::play(if failed { Sfx::Error } else { Sfx::Done });
-        self.status = msg;
+        for line in lines {
+            let level = if line.starts_with("Error:") {
+                LogLevel::Error
+            } else if failed {
+                LogLevel::Error
+            } else {
+                LogLevel::Ok
+            };
+            self.log_entry(level, line);
+        }
     }
 
     fn run_async<F>(&mut self, ctx: &egui::Context, label: &str, work: F)
@@ -308,7 +400,7 @@ impl App {
     {
         let (tx, rx) = channel();
         self.pending = Some(rx);
-        self.status = format!("{} running...", label);
+        self.log_info(format!("{} started", label));
         std::thread::spawn(move || {
             let msg = match work() {
                 Ok(m) => m,
@@ -323,10 +415,8 @@ impl App {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(msg) => {
-                    let failed = msg.starts_with("Error");
-                    sound::play(if failed { Sfx::Error } else { Sfx::Done });
-                    self.status = msg;
                     self.pending = None;
+                    self.finish_status(msg);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(100));
@@ -411,13 +501,11 @@ impl App {
         self.sync_setup_fields();
         self.settings.last_qc = self.edit_qc.clone();
         match crate::settings::save_settings(&self.settings) {
-            Ok(()) => {
-                self.status = format!(
-                    "Settings saved to {}",
-                    crate::settings::settings_path().display()
-                )
-            }
-            Err(e) => self.status = format!("Error saving settings: {:#}", e),
+            Ok(()) => self.log_ok(format!(
+                "Settings saved to {}",
+                crate::settings::settings_path().display()
+            )),
+            Err(e) => self.log_error(format!("Error saving settings: {:#}", e)),
         }
     }
 
@@ -447,10 +535,12 @@ impl App {
     fn run_info(&mut self) {
         let over: i32 = self.view_override_version.trim().parse().unwrap_or(0);
         let over = if over > 0 { Some(over) } else { None };
-        match decompile::model_info_with_override(&PathBuf::from(&self.input), over) {
+        let path = PathBuf::from(self.view_smd.trim());
+        match decompile::model_info_with_override(&path, over) {
             Ok(info) => {
-                self.info_text = info.clone();
-                self.finish_status(info);
+                let summary = info.lines().next().unwrap_or("Model info").to_string();
+                self.info_text = info;
+                self.finish_status(format!("Model info {}: {}", path.display(), summary));
             }
             Err(e) => {
                 let msg = format!("Error: {:#}", e);
@@ -459,9 +549,11 @@ impl App {
             }
         }
     }
-    fn run_unpack(&mut self) {
+    fn run_unpack(&mut self, ctx: &egui::Context) {
+        if self.pending.is_some() {
+            return;
+        }
         let input = PathBuf::from(&self.input);
-        let out = PathBuf::from(&self.output);
         let opts = packages::UnpackOptions {
             folder_per_package: self.unpack_folder_per_package,
             keep_full_path: self.unpack_keep_full_path,
@@ -469,23 +561,148 @@ impl App {
             log_file: self.unpack_log_file,
             append_log: false,
         };
-        let out = if self.output.trim().is_empty() {
-            crate::settings::resolve_unpack_output(&input, None, &self.settings)
+        let raw_out = self.output.trim().to_string();
+        let out = if raw_out.is_empty() || raw_out == "." || raw_out == "./" || raw_out == ".\\" {
+            if raw_out.is_empty() {
+                crate::settings::resolve_unpack_output(&input, None, &self.settings)
+            } else {
+                // "." means next to the selected package/folder, not the
+                // process working directory (which may be anywhere).
+                if input.is_file() {
+                    input
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| PathBuf::from("."))
+                } else {
+                    input.clone()
+                }
+            }
         } else {
-            out
+            let p = PathBuf::from(&raw_out);
+            if p.is_absolute() {
+                p
+            } else {
+                let base = if input.is_file() {
+                    input
+                        .parent()
+                        .filter(|q| !q.as_os_str().is_empty())
+                        .map(|q| q.to_path_buf())
+                        .unwrap_or_else(|| PathBuf::from("."))
+                } else {
+                    input.clone()
+                };
+                base.join(p)
+            }
         };
-        let res = if input.is_dir() {
-            packages::unpack_folder(&input, &out, self.unpack_recursive, &opts)
-                .map(|(pkgs, files)| format!("{} files from {} packages", files, pkgs))
-        } else {
-            packages::unpack_package_with(&input, &out, &opts)
-                .map(|n| format!("{} entries", n))
-        };
-        let msg = match res {
-            Ok(m) => format!("Unpacked: {}", m),
-            Err(e) => format!("Error: {:#}", e),
-        };
-        self.finish_status(msg);
+        let recursive = self.unpack_recursive;
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let input_abs = std::fs::canonicalize(&input).unwrap_or_else(|_| {
+            if input.is_absolute() { input.clone() } else { cwd.join(&input) }
+        });
+        let out_abs = std::fs::canonicalize(&out).unwrap_or_else(|_| {
+            if out.is_absolute() { out.clone() } else { cwd.join(&out) }
+        });
+        let workers = packages::unpack_worker_count();
+        self.log_info(format!("Unpack input : {}", input_abs.display()));
+        self.log_info(format!("Output folder: {}", out_abs.display()));
+        self.log_info(format!(
+            "Workers      : {} CPU thread(s)",
+            workers
+        ));
+        self.run_async(ctx, "Unpack", move || {
+            let started = std::time::Instant::now();
+            let folder_mode = input.is_dir();
+            let report = if folder_mode {
+                packages::unpack_folder_report(&input, &out, recursive, &opts)
+            } else {
+                packages::unpack_package_report_with(&input, &out, &opts)
+            }
+            .map_err(|e| format!("{:#}", e))?;
+            let final_out = std::fs::canonicalize(&out).unwrap_or_else(|_| out.clone());
+            let mut lines = Vec::new();
+            if folder_mode {
+                for (pkg, files, bytes) in &report.package_runs {
+                    lines.push(format!(
+                        "  {} -> {} file(s), {}",
+                        pkg,
+                        files,
+                        fmt_bytes(*bytes)
+                    ));
+                }
+            }
+            lines.push(format!(
+                "Unpacked {} file(s) ({}) from {} package(s) in {:.2}s using up to {} thread(s)",
+                report.files,
+                fmt_bytes(report.bytes),
+                if report.packages.max(1) == 1 && report.package_runs.len() <= 1 {
+                    1
+                } else {
+                    report.packages
+                },
+                started.elapsed().as_secs_f64(),
+                workers
+            ));
+            lines.push(format!("Files written to: {}", final_out.display()));
+            // Top-level folders breakdown
+            let mut dirs: std::collections::BTreeMap<String, (usize, u64)> =
+                std::collections::BTreeMap::new();
+            let mut exts: std::collections::BTreeMap<String, (usize, u64)> =
+                std::collections::BTreeMap::new();
+            for (rel, size) in &report.entries {
+                let norm = rel.replace('\\', "/");
+                let key = match norm.split_once('/') {
+                    Some((top, _)) if !top.is_empty() => format!("{}/", top),
+                    _ => "(root)".to_string(),
+                };
+                let d = dirs.entry(key).or_insert((0, 0));
+                d.0 += 1;
+                d.1 += *size;
+                if let Some((_, ext)) = norm.rsplit_once('.') {
+                    if !ext.is_empty() && ext.len() <= 8 {
+                        let e = exts.entry(format!(".{}", ext.to_lowercase())).or_insert((0, 0));
+                        e.0 += 1;
+                        e.1 += *size;
+                    }
+                }
+            }
+            let mut dir_list: Vec<(String, usize, u64)> = dirs
+                .into_iter()
+                .map(|(k, (c, b))| (k, c, b))
+                .collect();
+            dir_list.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+            if !dir_list.is_empty() {
+                lines.push("Top-level folders:".to_string());
+                for (name, count, bytes) in dir_list.iter().take(14) {
+                    lines.push(format!(
+                        "  {:<28} {:>6} file(s)  {:>10}",
+                        name,
+                        count,
+                        fmt_bytes(*bytes)
+                    ));
+                }
+                if dir_list.len() > 14 {
+                    lines.push(format!("  ... and {} more folder(s)", dir_list.len() - 14));
+                }
+            }
+            let mut ext_list: Vec<(String, usize)> = exts
+                .into_iter()
+                .map(|(k, (c, _))| (k, c))
+                .collect();
+            ext_list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            if !ext_list.is_empty() {
+                let top: Vec<String> = ext_list
+                    .iter()
+                    .take(10)
+                    .map(|(e, c)| format!("{} x{}", e, c))
+                    .collect();
+                lines.push(format!("File types: {}", top.join("  ")));
+            }
+            for err in &report.errors {
+                lines.push(format!("Error: {}", err));
+            }
+            Ok(lines.join("\n"))
+        });
     }
     fn run_pack(&mut self) {
         let input = PathBuf::from(&self.input);
@@ -512,7 +729,7 @@ impl App {
                     .filter(|t| !t.is_empty())
                     .collect();
                 if let Err(e) = tools::create_addon_json(&input, &title, &tags) {
-                    self.status = format!("Error writing addon.json: {:#}", e);
+                    self.log_error(format!("Error writing addon.json: {:#}", e));
                     return;
                 }
             }
@@ -601,6 +818,8 @@ impl App {
         let settings_for_folder = self.settings.clone();
         self.run_async(ctx, "Compile", move || {
             if qc.is_dir() {
+                let started = std::time::Instant::now();
+                let workers = packages::unpack_worker_count();
                 let results = tools::compile_folder_with_options(
                     &qc,
                     recursive,
@@ -616,22 +835,39 @@ impl App {
                     .iter()
                     .map(|(_, o)| o.auto_lod_files.len())
                     .sum();
-                let lod_msg = if lod_files > 0 {
-                    format!("; {} auto-LOD SMD(s) generated", lod_files)
-                } else {
-                    String::new()
-                };
-                return Ok(format!(
-                    "Compiled {} QC file(s) from {}{}",
+                let mut lines = vec![format!(
+                    "Compiled {} QC file(s) from {} in {:.2}s using up to {} thread(s)",
                     results.len(),
                     qc.display(),
-                    lod_msg
-                ));
+                    started.elapsed().as_secs_f64(),
+                    workers
+                )];
+                for (q, o) in &results {
+                    let out = o.output.trim();
+                    if out.is_empty() {
+                        lines.push(format!("  {}", q.display()));
+                    } else {
+                        lines.push(format!("  {} -> {}", q.display(), out));
+                    }
+                    if !o.auto_lod_files.is_empty() {
+                        lines.push(format!("    {} auto-LOD SMD(s)", o.auto_lod_files.len()));
+                    }
+                    if let Some(l) = &o.log_path {
+                        lines.push(format!("    log: {}", l.display()));
+                    }
+                }
+                if lod_files > 0 {
+                    lines.push(format!("Total auto-LOD SMD(s): {}", lod_files));
+                }
+                return Ok(lines.join("\n"));
             }
             let outcome =
                 tools::compile_qc_with_options(&qc, game.as_deref(), out.as_deref(), studio.as_deref(), &[], &copts)
                     .map_err(|e| format!("{:#}", e))?;
             let mut msg = format!("Compiled {}", qc.display());
+            if !outcome.output.trim().is_empty() {
+                msg.push_str(&format!(" -> {}", outcome.output.trim()));
+            }
             if let Some(q) = outcome.qci_path {
                 msg.push_str(&format!("; definebones QCI: {}", q.display()));
             }
@@ -719,14 +955,14 @@ impl App {
             let app: u32 = match self.ws_app.trim().parse() {
                 Ok(v) => v,
                 Err(_) => {
-                    self.status = "Error: invalid App ID".to_string();
+                    self.log_error("Error: invalid App ID");
                     return;
                 }
             };
             let item: u64 = match self.ws_item.trim().parse() {
                 Ok(v) => v,
                 Err(_) => {
-                    self.status = "Error: invalid Workshop item ID".to_string();
+                    self.log_error("Error: invalid Workshop item ID");
                     return;
                 }
             };
@@ -961,6 +1197,22 @@ impl App {
     }
 }
 
+fn fmt_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
 fn opt_path(s: &str) -> Option<PathBuf> {
     let t = s.trim();
     if t.is_empty() {
@@ -1005,85 +1257,179 @@ fn draw_mesh_view(
     );
     let (sy, cy) = yaw.sin_cos();
     let (sp, cp) = pitch.sin_cos();
-    let rotate = |p: [f32; 3]| -> [f32; 3] {
-        let rel = [
-            p[0] - mesh.center[0],
-            p[1] - mesh.center[1],
-            p[2] - mesh.center[2],
-        ];
+    let radius = mesh.radius.max(0.001);
+    // Same Source Z-up -> Y-up conversion as the software renderer
+    // (render.rs), otherwise models lie on their back/side.
+    let rotate_dir = |p: [f32; 3]| -> [f32; 3] {
+        let rel = [p[0], p[2], p[1]];
         let x1 = rel[0] * cy + rel[2] * sy;
         let z1 = -rel[0] * sy + rel[2] * cy;
         let y2 = rel[1] * cp - z1 * sp;
         let z2 = rel[1] * sp + z1 * cp;
         [x1, y2, z2]
     };
-    let dist = mesh.radius * 3.0;
-    let base_scale = (rect.height().min(rect.width()) * 0.5) / (mesh.radius * 1.4);
-    // Group triangles by material into textured meshes.
-    let mut groups: Vec<(String, Vec<egui::epaint::Vertex>, Vec<u32>)> = Vec::new();
-    let mut group_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let rotate_point = |p: [f32; 3]| -> [f32; 3] {
+        rotate_dir([
+            p[0] - mesh.center[0],
+            p[1] - mesh.center[1],
+            p[2] - mesh.center[2],
+        ])
+    };
+    let cam_dist = radius * 4.5;
+    let fit = (rect.height().min(rect.width()) * 0.5) / (radius * 1.32)
+        * zoom.clamp(0.05, 32.0);
+    let focal = fit * cam_dist;
+    let key_light = {
+        let l = [-0.38f32, 0.62, 0.72];
+        let n = (l[0] * l[0] + l[1] * l[1] + l[2] * l[2]).sqrt();
+        [l[0] / n, l[1] / n, l[2] / n]
+    };
+    let fill_light = {
+        let l = [0.62f32, 0.18, 0.55];
+        let n = (l[0] * l[0] + l[1] * l[1] + l[2] * l[2]).sqrt();
+        [l[0] / n, l[1] / n, l[2] / n]
+    };
+    struct PTri {
+        mat: usize,
+        pts: [egui::Pos2; 3],
+        uv: [[f32; 2]; 3],
+        col: [egui::Color32; 3],
+    }
+    let bucket_count = 32usize;
+    let mut buckets: Vec<Vec<PTri>> = (0..bucket_count).map(|_| Vec::new()).collect();
     for (ti, tri) in tris.iter().enumerate() {
-        let r: [[f32; 3]; 3] = [rotate(tri[0]), rotate(tri[1]), rotate(tri[2])];
+        let r: [[f32; 3]; 3] = [
+            rotate_point(tri[0]),
+            rotate_point(tri[1]),
+            rotate_point(tri[2]),
+        ];
         let mut pts = [egui::Pos2::ZERO; 3];
+        let mut zs = [0.0f32; 3];
+        let mut invw = [0.0f32; 3];
+        let mut near = false;
         for (i, p) in r.iter().enumerate() {
-            let persp = dist / (dist - p[2] * 0.25).max(mesh.radius * 0.2);
+            let wcam = cam_dist - p[2];
+            if wcam <= radius * 0.05 {
+                near = true;
+                break;
+            }
+            invw[i] = 1.0 / wcam;
+            zs[i] = p[2];
             pts[i] = egui::pos2(
-                rect.center().x + p[0] * persp * base_scale * zoom,
-                rect.center().y - p[1] * persp * base_scale * zoom,
+                rect.center().x + p[0] * focal * invw[i],
+                rect.center().y - p[1] * focal * invw[i],
             );
         }
-        let u = [r[1][0] - r[0][0], r[1][1] - r[0][1], r[1][2] - r[0][2]];
-        let v = [r[2][0] - r[0][0], r[2][1] - r[0][1], r[2][2] - r[0][2]];
-        let n = [
-            u[1] * v[2] - u[2] * v[1],
-            u[2] * v[0] - u[0] * v[2],
-            u[0] * v[1] - u[1] * v[0],
-        ];
-        let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-        let light = [-0.4f32, -0.8, -0.45];
-        let shade = if nl > f32::EPSILON {
-            let d = (n[0] / nl) * light[0] + (n[1] / nl) * light[1] + (n[2] / nl) * light[2];
-            0.55 + 0.45 * d.abs()
-        } else {
-            0.5
-        };
-        let gray = egui::Color32::from_gray((shade * 255.0) as u8);
-        let mat = mesh
-            .materials
+        if near {
+            continue;
+        }
+        let area = (pts[1].x - pts[0].x) * (pts[2].y - pts[0].y)
+            - (pts[1].y - pts[0].y) * (pts[2].x - pts[0].x);
+        // Source models are single-sided; cull backfaces like the CLI renderer.
+        if area < 0.0 {
+            continue;
+        }
+        let depth = (zs[0] + zs[1] + zs[2]) / 3.0;
+        let rotated_normals: Option<[[f32; 3]; 3]> = mesh
+            .normals
             .get(ti)
+            .map(|n| [rotate_dir(n[0]), rotate_dir(n[1]), rotate_dir(n[2])]);
+        let face_n = {
+            let u = [
+                r[1][0] - r[0][0],
+                r[1][1] - r[0][1],
+                r[1][2] - r[0][2],
+            ];
+            let v = [
+                r[2][0] - r[0][0],
+                r[2][1] - r[0][1],
+                r[2][2] - r[0][2],
+            ];
+            let c = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
+            let n = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt().max(1e-8);
+            [c[0] / n, c[1] / n, c[2] / n]
+        };
+        let mut cols = [egui::Color32::WHITE; 3];
+        for i in 0..3 {
+            let mut n = rotated_normals
+                .map(|nn| nn[i])
+                .unwrap_or(face_n);
+            let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if nl > 1e-8 {
+                n = [n[0] / nl, n[1] / nl, n[2] / nl];
+            } else {
+                n = face_n;
+            }
+            if n[2] < 0.0 {
+                n = [-n[0], -n[1], -n[2]];
+            }
+            let hemi = 0.5 + 0.5 * n[1];
+            let key = (n[0] * key_light[0] + n[1] * key_light[1] + n[2] * key_light[2]).max(0.0);
+            let fill = (n[0] * fill_light[0] + n[1] * fill_light[1] + n[2] * fill_light[2]).max(0.0);
+            let light = (0.46 + 0.16 * hemi + 0.68 * key + 0.30 * fill).clamp(0.42, 1.25);
+            let v = (light * 255.0).min(255.0) as u8;
+            cols[i] = egui::Color32::from_rgb(v, v, v);
+        }
+        let uv = mesh.uv.get(ti).copied().unwrap_or([[0.0; 2]; 3]);
+        let mat = if ti < mesh.materials.len() { ti } else { 0 };
+        let b = (((depth + radius) / (2.0 * radius)) * (bucket_count as f32 - 1.0))
+            .clamp(0.0, bucket_count as f32 - 1.0) as usize;
+        let _ = area;
+        buckets[b].push(PTri {
+            mat,
+            pts,
+            uv,
+            col: cols,
+        });
+    }
+    // Draw far-to-near (painter's algorithm) in depth buckets grouped by
+    // material, so front faces overwrite back faces and textures show cleanly.
+    let mat_count = mesh.materials.len().max(1);
+    let mut mat_tex_ids: Vec<egui::TextureId> = Vec::with_capacity(mat_count);
+    for mi in 0..mat_count {
+        let mat_name = mesh
+            .materials
+            .get(mi)
             .cloned()
             .unwrap_or_else(|| "default".to_string());
-        let gi = *group_index.entry(mat.clone()).or_insert_with(|| {
-            groups.push((mat.clone(), Vec::new(), Vec::new()));
-            groups.len() - 1
-        });
-        let uv = mesh.uv.get(ti).copied().unwrap_or([[0.0; 2]; 3]);
-        let base = groups[gi].1.len() as u32;
-        for i in 0..3 {
-            groups[gi].1.push(egui::epaint::Vertex {
-                pos: pts[i],
-                uv: egui::pos2(uv[i][0], uv[i][1]),
-                color: gray,
-            });
-        }
-        groups[gi].2.extend([base, base + 1, base + 2]);
-    }
-    if std::env::var_os("CROWBARRS_DEBUG_ANIM").is_some() {
-        for (mat, vertices, indices) in &groups {
-            eprintln!("group {} verts={} indices={}", mat, vertices.len(), indices.len());
-        }
-    }
-    for (mat, vertices, indices) in groups {
-        let texture_id = tex_handles
-            .get(&mat)
+        let id = tex_handles
+            .get(&mat_name)
             .or_else(|| tex_handles.get(""))
             .map(|h| h.id())
             .unwrap_or_default();
-        painter.add(egui::Shape::Mesh(egui::epaint::Mesh {
-            indices,
-            vertices,
-            texture_id,
-        }));
+        mat_tex_ids.push(id);
+    }
+    for bucket in buckets {
+        if bucket.is_empty() {
+            continue;
+        }
+        let mut by_mat: std::collections::BTreeMap<usize, (Vec<egui::epaint::Vertex>, Vec<u32>)> =
+            std::collections::BTreeMap::new();
+        for t in bucket {
+            let mi = if t.mat < mat_count { t.mat } else { 0 };
+            let entry = by_mat.entry(mi).or_default();
+            let base = entry.0.len() as u32;
+            for k in 0..3 {
+                entry.0.push(egui::epaint::Vertex {
+                    pos: t.pts[k],
+                    // Source UVs need the same V flip as render.rs.
+                    uv: egui::pos2(t.uv[k][0], 1.0 - t.uv[k][1]),
+                    color: t.col[k],
+                });
+            }
+            entry.1.extend([base, base + 1, base + 2]);
+        }
+        for (mi, (vertices, indices)) in by_mat {
+            painter.add(egui::Shape::Mesh(egui::epaint::Mesh {
+                indices,
+                vertices,
+                texture_id: mat_tex_ids.get(mi).copied().unwrap_or_default(),
+            }));
+        }
     }
     let _ = resp;
 }
@@ -1179,16 +1525,18 @@ impl App {
             &self.settings,
         );
         if r.action == "unknown" {
-            self.status = format!("Unhandled file: {}", path.display());
+            self.log_warn(format!("Unhandled file: {}", path.display()));
             return;
         }
         for (k, v) in &r.values {
             match k.as_str() {
                 "unpack_package"
                 | "decompile_mdl"
-                | "pack_input"
-                | "preview_mdl"
-                | "view_mdl" => self.input = v.clone(),
+                | "pack_input" => self.input = v.clone(),
+                "preview_mdl" | "view_mdl" => {
+                    self.input = v.clone();
+                    self.view_smd = v.clone();
+                }
                 "publish_content" => {
                     self.ws_folder = v.clone();
                     self.ws_publish = true;
@@ -1218,7 +1566,34 @@ impl App {
         if let Some(t) = tab {
             self.set_tab(t);
         }
-        self.status = format!("Opened {} -> {} ({})", path.display(), r.action, r.tab);
+        if matches!(r.tab.as_str(), "preview" | "view") && !self.view_smd.trim().is_empty() {
+            // A dropped model must land directly in the 3D viewport.
+            let model_path = PathBuf::from(self.view_smd.trim());
+            match crate::viewer::load_preview_mesh(&model_path) {
+                Ok(mesh) => {
+                    let msg = format!(
+                        "Loaded {} ({} triangles, radius {:.2})",
+                        self.view_smd,
+                        mesh.tris.len(),
+                        mesh.radius
+                    );
+                    self.view_textures.clear();
+                    self.view_mesh = Some(mesh);
+                    self.finish_status(msg);
+                }
+                Err(e) => {
+                    self.view_textures.clear();
+                    self.view_mesh = None;
+                    self.log_error(format!("Error loading model: {:#}", e));
+                }
+            }
+        }
+        self.log_info(format!(
+            "Opened {} -> {} ({})",
+            path.display(),
+            r.action,
+            r.tab
+        ));
     }
 }
 

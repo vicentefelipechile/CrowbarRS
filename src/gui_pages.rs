@@ -420,7 +420,6 @@ impl App {
             });
         if let Some(t) = chosen_tab {
             self.set_tab(t);
-            self.status = format!("{} selected", page_title(t));
         }
     }
 
@@ -828,7 +827,7 @@ impl App {
         });
     }
 
-    fn ui_unpack(&mut self, ui: &mut egui::Ui) {
+    fn ui_unpack(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         card(ui, ph::ARCHIVE, "Package and destination", |ui| {
             path_field(
                 ui,
@@ -907,7 +906,7 @@ impl App {
         });
         ui.horizontal(|ui| {
             if primary_action(ui, ph::FOLDER_OPEN, "Unpack", !self.input.trim().is_empty()) {
-                self.run_unpack();
+                self.run_unpack(ctx);
             }
             muted(ui, "Supports GMA, VPK, FPX, APK and HFS archives.");
         });
@@ -1034,13 +1033,13 @@ impl App {
                             if !info.description.is_empty() {
                                 self.ws_desc = info.description;
                             }
-                            self.status = format!("Loaded {}", p.display());
+                            self.log_ok(format!("Loaded {}", p.display()));
                         }
-                        Err(e) => self.status = format!("Error: {:#}", e),
+                        Err(e) => self.log_error(format!("Error: {:#}", e)),
                     }
                 }
                 if rs_button(ui, format!("{}  Read workshop item metadata", ph::GLOBE)).clicked() {
-                    self.status = "Use Download to inspect Workshop items; Read addon.json reads local metadata.".to_string();
+                    self.log_info("Use Download to inspect Workshop items; Read addon.json reads local metadata.");
                 }
                 muted(ui, "addon.json title/tags are filled automatically when present.");
             });
@@ -1095,8 +1094,8 @@ impl App {
                 if rs_button(ui, format!("{}  List published items (gmpublish list)", ph::GLOBE)).clicked() {
                     let tool = opt_path(&self.ws_gmpublish);
                     match tools::list_workshop_gmpublish(tool.as_deref()) {
-                        Ok(out) => self.status = out.trim().to_string(),
-                        Err(e) => self.status = format!("Error: {:#}", e),
+                        Ok(out) => self.log_ok(out.trim().to_string()),
+                        Err(e) => self.log_error(format!("Error: {:#}", e)),
                     }
                 }
                 rs_checkbox(ui, 
@@ -1106,8 +1105,8 @@ impl App {
                 if rs_danger_button(ui, format!("{}  Delete item…", ph::TRASH), true).clicked() {
                     let id: u64 = self.ws_pub_id.trim().parse().unwrap_or(0);
                     match tools::delete_workshop_item(id, self.ws_confirm_delete) {
-                        Ok(m) => self.status = m,
-                        Err(e) => self.status = format!("Error: {:#}", e),
+                        Ok(m) => self.log_ok(m),
+                        Err(e) => self.log_error(format!("Error: {:#}", e)),
                     }
                 }
             });
@@ -1122,53 +1121,6 @@ impl App {
     }
 
     fn ui_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        card(ui, ph::MAGNIFYING_GLASS, "Data Viewer (model information)", |ui| {
-            path_field(
-                ui,
-                "MDL file",
-                &mut self.input,
-                "Select a .mdl model to inspect.",
-                PathTarget::Input,
-            );
-            let mut ver = self.view_override_version.clone();
-            if ver.trim().is_empty() {
-                ver = "0".to_string();
-            }
-            combo_field(
-                ui,
-                "view_override",
-                "MDL version override",
-                &mut ver,
-                &[
-                    ("0", "Auto-detect"),
-                    ("10", "GoldSrc 10"),
-                    ("27", "Source 27"),
-                    ("31", "Source 31"),
-                    ("36", "Source 36"),
-                    ("37", "Source 37"),
-                    ("44", "Source 44"),
-                    ("48", "Source 48"),
-                    ("49", "Source 49"),
-                    ("52", "Titanfall 52"),
-                    ("53", "Titanfall 53"),
-                    ("57", "Titanfall 57"),
-                ],
-                "",
-            );
-            self.view_override_version = ver;
-            ui.horizontal(|ui| {
-                if rs_button(ui, format!("{}  Inspect model", ph::MAGNIFYING_GLASS)).clicked() {
-                    self.run_info();
-                }
-                if rs_button(ui, format!("{}  Clear", ph::X)).clicked() {
-                    self.info_text.clear();
-                }
-                muted(ui, "Output is shown below; scroll for full details.");
-            });
-            if !self.info_text.is_empty() {
-                rs_text_area(ui, &mut self.info_text, 10, true);
-            }
-        });
         card(ui, ph::EYE, "3D Preview", |ui| {
             path_field(
                 ui,
@@ -1189,10 +1141,12 @@ impl App {
                                 m.radius
                             );
                             self.finish_status(msg);
+                            self.view_textures.clear();
                             self.view_mesh = Some(m);
                         }
                         Err(e) => {
                             self.finish_status(format!("Error loading model: {:#}", e));
+                            self.view_textures.clear();
                             self.view_mesh = None;
                         }
                     }
@@ -1389,7 +1343,7 @@ impl App {
                         {
                             match self.view_mesh.clone() {
                                 None => {
-                                    self.status = "Load a model first".to_string();
+                                    self.log_warn("Load a model first");
                                 }
                                 Some(mut m) => {
                                     let opts = crate::render::RenderOptions {
@@ -1403,15 +1357,14 @@ impl App {
                                         &mut m, &clip, frame, opts, &path,
                                     ) {
                                         Ok(()) => {
-                                            self.status = format!(
+                                            self.log_ok(format!(
                                                 "PNG exported: {} (frame {})",
                                                 path.display(),
                                                 frame
-                                            );
+                                            ));
                                         }
                                         Err(e) => {
-                                            self.status =
-                                                format!("Error exporting PNG: {:#}", e);
+                                            self.log_error(format!("Error exporting PNG: {:#}", e));
                                         }
                                     }
                                 }
@@ -1435,7 +1388,7 @@ impl App {
                         {
                             match self.view_mesh.clone() {
                                 None => {
-                                    self.status = "Load a model first".to_string();
+                                    self.log_warn("Load a model first");
                                 }
                                 Some(mut m) => {
                                     let opts = crate::render::RenderOptions {
@@ -1469,7 +1422,7 @@ impl App {
                     }
                 });
             }
-            if let Some(mut mesh) = self.view_mesh.clone() {
+            if let Some(mesh) = self.view_mesh.clone() {
                 let draw_tris = match &self.view_clip {
                     Some(clip) => crate::viewer::skin_frame(
                         &mesh,
@@ -1478,32 +1431,6 @@ impl App {
                     ),
                     None => mesh.tris.clone(),
                 };
-                // Frame the drawn pose.
-                let mut mn = [f32::INFINITY; 3];
-                let mut mx = [f32::NEG_INFINITY; 3];
-                for t in &draw_tris {
-                    for p in t {
-                        for c in 0..3 {
-                            mn[c] = mn[c].min(p[c]);
-                            mx[c] = mx[c].max(p[c]);
-                        }
-                    }
-                }
-                if mn[0].is_finite() {
-                    mesh.center = [
-                        (mn[0] + mx[0]) / 2.0,
-                        (mn[1] + mx[1]) / 2.0,
-                        (mn[2] + mx[2]) / 2.0,
-                    ];
-                    mesh.radius = [
-                        (mx[0] - mn[0]) / 2.0,
-                        (mx[1] - mn[1]) / 2.0,
-                        (mx[2] - mn[2]) / 2.0,
-                    ]
-                    .into_iter()
-                    .fold(0.0f32, f32::max)
-                    .max(0.001);
-                }
                 if !self.view_textures.contains_key("") {
                     let white = ctx.load_texture(
                         "white1x1",
@@ -1552,8 +1479,51 @@ impl App {
                 ui.add_space(8.0);
                 muted(
                     ui,
-                    "No mesh loaded. Select a .mdl or reference SMD and press Load model.",
+                    "No mesh loaded. Drag a .mdl/.smd here or select one above and press Load model.",
                 );
+            }
+            ui.add_space(8.0);
+            rs_separator(ui);
+            ui.add_space(6.0);
+            let mut ver = self.view_override_version.clone();
+            if ver.trim().is_empty() {
+                ver = "0".to_string();
+            }
+            ui.horizontal_wrapped(|ui| {
+                if rs_button(ui, format!("{}  Model info", ph::MAGNIFYING_GLASS)).clicked() {
+                    self.run_info();
+                }
+                field_label(ui, "MDL version");
+                rs_combo(
+                    ui,
+                    "view_override",
+                    &mut ver,
+                    &[
+                        ("0", "Auto-detect"),
+                        ("10", "GoldSrc 10"),
+                        ("27", "Source 27"),
+                        ("31", "Source 31"),
+                        ("36", "Source 36"),
+                        ("37", "Source 37"),
+                        ("44", "Source 44"),
+                        ("48", "Source 48"),
+                        ("49", "Source 49"),
+                        ("52", "Titanfall 52"),
+                        ("53", "Titanfall 53"),
+                        ("57", "Titanfall 57"),
+                    ],
+                    190.0,
+                );
+                if !self.info_text.is_empty()
+                    && rs_button(ui, format!("{}  Clear info", ph::X)).clicked()
+                {
+                    self.info_text.clear();
+                }
+            });
+            self.view_override_version = ver;
+            if !self.info_text.is_empty() {
+                ui.add_space(6.0);
+                rs_text_area(ui, &mut self.info_text, 9, true);
             }
         });
     }
@@ -1573,7 +1543,7 @@ impl App {
                     self.settings.last_qc = self.edit_qc.clone();
                     let _ = crate::settings::save_settings(&self.settings);
                     self.set_tab(Tab::Compile);
-                    self.status = "QC loaded in Compile".to_string();
+                    self.log_ok("QC loaded in Compile");
                 }
                 if rs_button(ui, format!("{}  Decompile", ph::ARROW_FAT_LINES_DOWN)).clicked() {
                     self.run_edit_decompile();
@@ -1581,18 +1551,18 @@ impl App {
                 if rs_button(ui, format!("{}  Open in system editor", ph::ARROW_SQUARE_OUT)).clicked() {
                     let path = self.edit_qc.clone();
                     match std::process::Command::new("xdg-open").arg(&path).spawn() {
-                        Ok(_) => self.status = format!("Opening {}", path),
-                        Err(e) => self.status = format!("Error opening editor: {}", e),
+                        Ok(_) => self.log_info(format!("Opening {}", path)),
+                        Err(e) => self.log_error(format!("Error opening editor: {}", e)),
                     }
                 }
                 if rs_button(ui, format!("{}  Reload preview", ph::ARROWS_CLOCKWISE)).clicked() {
                     match std::fs::read_to_string(self.edit_qc.trim()) {
                         Ok(t) => {
                             self.edit_preview = t;
-                            self.status = format!("Loaded {}", self.edit_qc);
+                            self.log_ok(format!("Loaded {}", self.edit_qc));
                         }
                         Err(e) => {
-                            self.status = format!("Error reading QC: {}", e);
+                            self.log_error(format!("Error reading QC: {}", e));
                             self.edit_preview.clear();
                         }
                     }
@@ -1857,29 +1827,29 @@ impl App {
                     }
                     self.load_setup_fields();
                     self.save_settings();
-                    self.status = if detected.is_empty() {
-                        "Auto-detect: no games found in the configured libraries".to_string()
+                    if detected.is_empty() {
+                        self.log_warn("Auto-detect: no games found in the configured libraries");
                     } else {
-                        format!(
+                        self.log_ok(format!(
                             "Auto-detected {} game(s): {}",
                             detected.len(),
                             names.join(", ")
-                        )
-                    };
+                        ));
+                    }
                 }
                 if rs_button(ui, format!("{}  Create models folder tree (game VPKs)", ph::FOLDERS)).clicked() {
                     let path = self.su_game.trim();
                     if path.is_empty() {
-                        self.status = "Create models folder tree: Game dir is empty".to_string();
+                        self.log_warn("Create models folder tree: Game dir is empty");
                     } else {
                         match packages::create_models_folder_tree(Path::new(path)) {
                             Ok(t) => {
-                                self.status = format!(
+                                self.log_ok(format!(
                                     "Models folder tree: {} package(s), {} models/ entries, {} folder(s) created",
                                     t.packages_scanned, t.model_entries, t.dirs_created
-                                )
+                                ));
                             }
-                            Err(e) => self.status = format!("Error: {:#}", e),
+                            Err(e) => self.log_error(format!("Error: {:#}", e)),
                         }
                     }
                 }
@@ -1967,12 +1937,12 @@ impl App {
                     .unwrap_or_else(|_| "CrowbarRS".to_string());
                 match crate::shell::apply_file_associations(&self.settings, &exe, None) {
                     Ok(ops) => {
-                        self.status = format!(
+                        self.log_ok(format!(
                             "Applied {} file-association registry operation(s)",
                             ops.len()
-                        )
+                        ));
                     }
-                    Err(e) => self.status = format!("Error: {:#}", e),
+                    Err(e) => self.log_error(format!("Error: {:#}", e)),
                 }
             }
         });
@@ -2072,7 +2042,7 @@ impl App {
                 Tab::Decompile => self.ui_decompile(ui),
                 Tab::Compile => self.ui_compile(ctx, ui),
                 Tab::Pack => self.ui_pack(ui),
-                Tab::Unpack => self.ui_unpack(ui),
+                Tab::Unpack => self.ui_unpack(ctx, ui),
                 Tab::Download => self.ui_download(ctx, ui),
                 Tab::Publish => self.ui_publish(ctx, ui),
                 Tab::View => self.ui_view(ctx, ui),
@@ -2083,10 +2053,6 @@ impl App {
                 Tab::Update => self.ui_update(ctx, ui),
             });
     }
-}
-
-fn page_title(tab: Tab) -> &'static str {
-    page_meta(tab).0
 }
 
 fn page_meta(tab: Tab) -> (&'static str, &'static str) {
@@ -2149,26 +2115,33 @@ fn status_panel_ui(app: &mut App, ctx: &egui::Context) {
                     let sctx = ui.ctx().clone();
                     rs_spinner(ui, &sctx, 14.0);
                 }
+                let copy_all: String = app
+                    .log
+                    .iter()
+                    .map(|e| format!("[{}] {:<5} {}\n", e.time, e.level.tag(), e.text))
+                    .collect();
+                let mut clear_log = false;
+                let mut copy_log = false;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if rs_small_button(ui, format!("{}  Clear", ph::TRASH)).clicked() {
-                        app.status.clear();
+                        clear_log = true;
                     }
                     if rs_small_button_enabled(
                         ui,
                         format!("{}  Copy", ph::COPY),
-                        !app.status.is_empty(),
+                        !app.log.is_empty(),
                     ) {
-                        ui.output_mut(|o| o.copied_text = app.status.clone());
+                        copy_log = true;
                     }
                 });
+                if clear_log {
+                    app.log.clear();
+                }
+                if copy_log && !copy_all.is_empty() {
+                    ui.output_mut(|o| o.copied_text = copy_all);
+                }
             });
             ui.add_space(6.0);
-            let text = if app.status.is_empty() {
-                "Ready. Choose a workspace, browse for files or drop a file onto the window."
-            } else {
-                &app.status
-            };
-            let is_err = text.starts_with("Error");
             let fill = egui::Frame::none()
                 .fill(BG_FIELD)
                 .stroke(egui::Stroke::new(1.0_f32, BORDER))
@@ -2181,15 +2154,56 @@ fn status_panel_ui(app: &mut App, ctx: &egui::Context) {
                 egui::ScrollArea::vertical()
                     .id_salt("log_scroll")
                     .auto_shrink([false, false])
+                    .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(text)
-                                    .font(f_mono(11.7))
-                                    .color(if is_err { TEXT_ERR } else { TEXT_MAIN }),
-                            )
-                            .wrap(),
-                        );
+                        if app.log.is_empty() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Ready. Choose a workspace, browse for files or drop a file onto the window.",
+                                )
+                                .font(f_mono(11.5))
+                                .color(TEXT_MUTED),
+                            );
+                        }
+                        for e in &app.log {
+                            let level_color = e.level.color();
+                            let text_color = match e.level {
+                                LogLevel::Info => TEXT_MAIN,
+                                _ => level_color,
+                            };
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(
+                                &format!("{} ", e.time),
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: f_mono(10.8),
+                                    color: TEXT_DIM,
+                                    valign: egui::Align::Center,
+                                    ..Default::default()
+                                },
+                            );
+                            job.append(
+                                &format!("{:<5} ", e.level.tag()),
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: f_mono(10.8),
+                                    color: level_color,
+                                    valign: egui::Align::Center,
+                                    ..Default::default()
+                                },
+                            );
+                            job.append(
+                                &e.text,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: f_mono(11.5),
+                                    color: text_color,
+                                    valign: egui::Align::Center,
+                                    ..Default::default()
+                                },
+                            );
+                            ui.add(egui::Label::new(job).wrap());
+                        }
                     });
             });
         });
